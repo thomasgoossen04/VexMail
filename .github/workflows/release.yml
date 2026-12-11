@@ -60,25 +60,25 @@ jobs:
           # 1. `bool near` collides with Windows <minwindef.h> `#define near`
           # 2. `StretchDIBits` needs dynamic gdi32.dll load when cross-linking with zig cc
           UI_DIR="$RUNNER_TEMP/vex/share/vex/pkgs/ui/src"
-          if grep -q "bool near = " "$UI_DIR/cx.vx"; then
-            sed -i 's/bool near = /bool is_near = /g; s/&& near &&/&& is_near \&\&/g' "$UI_DIR/cx.vx"
-          fi
-          if grep -q "    StretchDIBits(hdc," "$UI_DIR/vx_sw_present.h"; then
-            python3 - "$UI_DIR/vx_sw_present.h" <<'PY'
+          python3 - "$UI_DIR/cx.vx" "$UI_DIR/vx_sw_present.h" <<'PY'
           import sys
-          p = sys.argv[1]
-          src = open(p).read()
+          cx_path, sw_path = sys.argv[1], sys.argv[2]
+          cx = open(cx_path).read()
+          if "bool near = " in cx:
+              cx = cx.replace("bool near = ", "bool is_near = ").replace("&& near &&", "&& is_near &&")
+              open(cx_path, "w").write(cx)
+          sw = open(sw_path).read()
           old = "    StretchDIBits(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"
-          new = """    typedef int (WINAPI *vx_stretch_dibits_fn)(HDC, int, int, int, int, int, int, int, int, const VOID*, const BITMAPINFO*, UINT, DWORD);
+          if old in sw:
+              new = """    typedef int (WINAPI *vx_stretch_dibits_fn)(HDC, int, int, int, int, int, int, int, int, const VOID*, const BITMAPINFO*, UINT, DWORD);
               static vx_stretch_dibits_fn p_stretch = NULL;
               if (!p_stretch) {
                   HMODULE gdi = LoadLibraryA("gdi32.dll");
                   if (gdi) p_stretch = (vx_stretch_dibits_fn)(void*)GetProcAddress(gdi, "StretchDIBits");
               }
               if (p_stretch) p_stretch(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"""
-          open(p, "w").write(src.replace(old, new, 1))
+              open(sw_path, "w").write(sw.replace(old, new, 1))
           PY
-          fi
 
       - name: Cache llama.cpp & native builds
         uses: actions/cache@v4
