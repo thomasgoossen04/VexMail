@@ -37,12 +37,16 @@ jobs:
             python3-cryptography
 
       - name: Install Vex toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/thomasgoossen04/Vex/releases/latest/download/install.sh | sh
-          echo "$HOME/.vex/bin" >> "$GITHUB_PATH"
-          "$HOME/.vex/bin/vex" --version
-          "$HOME/.vex/bin/vmm" --version
+          mkdir -p "$RUNNER_TEMP/vex"
+          gh release download --repo thomasgoossen04/Vex --pattern 'vex-*-x86_64-linux.tar.gz' --dir "$RUNNER_TEMP/vex"
+          tar -xzf "$RUNNER_TEMP/vex"/vex-*-x86_64-linux.tar.gz -C "$RUNNER_TEMP/vex" --strip-components=1
+          echo "$RUNNER_TEMP/vex/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/vex/bin/vex" --version
+          "$RUNNER_TEMP/vex/bin/vmm" --version
 
       - name: Cache llama.cpp & native builds
         uses: actions/cache@v4
