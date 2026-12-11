@@ -3,6 +3,7 @@ project(vexmail_native LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Build llama.cpp as static libraries and bundle them into a single shared libai_bridge
@@ -47,3 +48,14 @@ target_include_directories(ai_bridge PUBLIC
 )
 
 target_link_libraries(ai_bridge PRIVATE llama)
+
+if(WIN32)
+    set_target_properties(ai_bridge PROPERTIES
+        PREFIX ""
+        IMPORT_PREFIX "lib"
+        WINDOWS_EXPORT_ALL_SYMBOLS ON
+    )
+    if(MINGW)
+        target_link_options(ai_bridge PRIVATE "-Wl,--export-all-symbols")
+    endif()
+endif()

@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build zip unzip pkg-config \
+            cmake ninja-build zip unzip pkg-config patchelf file \
             libvulkan-dev glslc glslang-tools spirv-headers \
             libx11-dev libxkbcommon-dev libwayland-dev \
             python3-cryptography
@@ -56,6 +56,29 @@ jobs:
           "$RUNNER_TEMP/vex/bin/vex" --version
           "$RUNNER_TEMP/vex/bin/vmm" --version
           "$RUNNER_TEMP/vex/bin/vex" toolchain install
+          # Compat fix for Vex <=0.2.11 Windows cross-compile (fixed upstream in Vex 0.2.12):
+          # 1. `bool near` collides with Windows <minwindef.h> `#define near`
+          # 2. `StretchDIBits` needs dynamic gdi32.dll load when cross-linking with zig cc
+          UI_DIR="$RUNNER_TEMP/vex/share/vex/pkgs/ui/src"
+          if grep -q "bool near = " "$UI_DIR/cx.vx"; then
+            sed -i 's/bool near = /bool is_near = /g; s/&& near &&/&& is_near \&\&/g' "$UI_DIR/cx.vx"
+          fi
+          if grep -q "    StretchDIBits(hdc," "$UI_DIR/vx_sw_present.h"; then
+            python3 - "$UI_DIR/vx_sw_present.h" <<'PY'
+          import sys
+          p = sys.argv[1]
+          src = open(p).read()
+          old = "    StretchDIBits(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"
+          new = """    typedef int (WINAPI *vx_stretch_dibits_fn)(HDC, int, int, int, int, int, int, int, int, const VOID*, const BITMAPINFO*, UINT, DWORD);
+              static vx_stretch_dibits_fn p_stretch = NULL;
+              if (!p_stretch) {
+                  HMODULE gdi = LoadLibraryA("gdi32.dll");
+                  if (gdi) p_stretch = (vx_stretch_dibits_fn)(void*)GetProcAddress(gdi, "StretchDIBits");
+              }
+              if (p_stretch) p_stretch(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"""
+          open(p, "w").write(src.replace(old, new, 1))
+          PY
+          fi
 
       - name: Cache llama.cpp & native builds
         uses: actions/cache@v4
@@ -80,24 +103,63 @@ jobs:
           echo "tag=v$VER" >> "$GITHUB_OUTPUT"
           echo "Building VexMail v$VER"
 
-      - name: Build Linux x86_64 release
+      - name: Build Linux x86_64 release (tar.gz + AppImage)
         run: |
           set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
           vmm build --release --target linux
           mkdir -p dist/linux-x86_64
           cp target/x86_64-linux-gnu.2.28/release/VexMail dist/linux-x86_64/VexMail
           cp target/x86_64-linux-gnu.2.28/release/libai_bridge.so dist/linux-x86_64/libai_bridge.so
-          tar -czf "dist/VexMail-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
+          # Make VexMail resolve libai_bridge.so from its own directory regardless of install path.
+          patchelf --set-rpath '$ORIGIN' dist/linux-x86_64/VexMail
+          tar -czf "dist/VexMail-${VER}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
+
+          # Also package a standalone single-file AppImage for Linux desktop users.
+          APPDIR="dist/VexMail.AppDir"
+          mkdir -p "$APPDIR/usr/bin"
+          cp dist/linux-x86_64/VexMail "$APPDIR/usr/bin/VexMail"
+          cp dist/linux-x86_64/libai_bridge.so "$APPDIR/usr/bin/libai_bridge.so"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          export LD_LIBRARY_PATH="${HERE}/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "${HERE}/usr/bin/VexMail" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          cat > "$APPDIR/vexmail.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=VexMail
+          Comment=Privacy-first email client with local AI triage
+          Exec=VexMail
+          Icon=vexmail
+          Categories=Network;Email;
+          Terminal=false
+          EOF
+          cat > "$APPDIR/vexmail.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+            <rect width="128" height="128" rx="28" fill="#18181b"/>
+            <rect x="20" y="34" width="88" height="60" rx="10" fill="none" stroke="#f4f4f5" stroke-width="8"/>
+            <path d="M24 40 L64 70 L104 40" fill="none" stroke="#60a5fa" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          EOF
+          cp "$APPDIR/vexmail.svg" "$APPDIR/.DirIcon"
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$RUNNER_TEMP/appimagetool" --no-appstream \
+            "$APPDIR" "dist/VexMail-${VER}-x86_64.AppImage"
+          chmod +x "dist/VexMail-${VER}-x86_64.AppImage"
 
       - name: Cross-build Windows x86_64 release
-        continue-on-error: true
         run: |
           set -euo pipefail
           VMM_TARGET_OS=windows VMM_TARGET_ARCH=x86_64 bash scripts/build_native.sh
           vmm build --release --target windows
           mkdir -p dist/windows-x86_64
           cp target/x86_64-windows-gnu/release/VexMail.exe dist/windows-x86_64/VexMail.exe
-          cp native/build-windows-x86_64/*ai_bridge*.dll dist/windows-x86_64/ai_bridge.dll
+          cp target/x86_64-windows-gnu/release/ai_bridge.dll dist/windows-x86_64/ai_bridge.dll
           (cd dist/windows-x86_64 && zip -9 -r "../VexMail-${{ steps.ver.outputs.version }}-windows-x86_64.zip" .)
 
       - name: Cross-build macOS aarch64 release (when MACOS_SDK_URL is configured)
@@ -134,7 +196,7 @@ jobs:
             --asset "windows:x86_64:zip:dist/VexMail-${VER}-windows-x86_64.zip" \
             --asset "macos:aarch64:tar.gz:dist/VexMail-${VER}-macos-aarch64.tar.gz" \
             --out dist/stable.json
-          (cd dist && sha256sum VexMail-*.tar.gz VexMail-*.zip stable.json 2>/dev/null > sha256sums.txt || sha256sum VexMail-*.tar.gz stable.json > sha256sums.txt)
+          (cd dist && sha256sum VexMail-*.AppImage VexMail-*.tar.gz VexMail-*.zip stable.json 2>/dev/null > sha256sums.txt || sha256sum VexMail-*.tar.gz stable.json > sha256sums.txt)
           cat dist/sha256sums.txt
 
       - name: Publish GitHub Release
@@ -145,7 +207,7 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           VER="${{ steps.ver.outputs.version }}"
           ASSETS=(dist/stable.json dist/sha256sums.txt)
-          for f in dist/VexMail-*.tar.gz dist/VexMail-*.zip; do
+          for f in dist/VexMail-*.AppImage dist/VexMail-*.tar.gz dist/VexMail-*.zip; do
             [ -f "$f" ] && ASSETS+=("$f")
           done
           if gh release view "$TAG" >/dev/null 2>&1; then
