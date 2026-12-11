@@ -15,18 +15,24 @@ set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 
+if(DEFINED ENV{CI})
+    # Portable x86_64/arm64 binaries for CI releases (avoid host-specific -march=native).
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+endif()
+
 # Cross-platform GPU acceleration:
 # - macOS: Metal (Apple Silicon / AMD)
 # - Linux / Windows: Vulkan (supports both iGPU and dedicated NVIDIA/AMD/Intel GPUs)
 if(APPLE)
     set(GGML_METAL ON CACHE BOOL "" FORCE)
 else()
-    find_package(Vulkan QUIET)
-    if(Vulkan_FOUND)
-        message(STATUS "[vexmail_native] Vulkan found — enabling GGML_VULKAN for iGPU/dGPU acceleration")
+    find_package(Vulkan QUIET COMPONENTS glslc)
+    find_package(SPIRV-Headers QUIET)
+    if(Vulkan_FOUND AND SPIRV-Headers_FOUND)
+        message(STATUS "[vexmail_native] Vulkan + SPIRV-Headers found — enabling GGML_VULKAN for iGPU/dGPU acceleration")
         set(GGML_VULKAN ON CACHE BOOL "" FORCE)
     else()
-        message(STATUS "[vexmail_native] Vulkan not found — building CPU-only backend")
+        message(STATUS "[vexmail_native] Vulkan/SPIRV-Headers not found — building CPU-only backend")
     endif()
 endif()
 
