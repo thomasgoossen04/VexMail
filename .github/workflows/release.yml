@@ -37,6 +37,12 @@ jobs:
             libx11-dev libxkbcommon-dev libwayland-dev \
             python3-cryptography
 
+      - name: Cache Vex Zig C23 toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.vex/toolchain
+          key: vex-zig-toolchain-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install Vex toolchain
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,8 +52,10 @@ jobs:
           gh release download --repo thomasgoossen04/Vex --pattern 'vex-*-x86_64-linux.tar.gz' --dir "$RUNNER_TEMP/vex"
           tar -xzf "$RUNNER_TEMP/vex"/vex-*-x86_64-linux.tar.gz -C "$RUNNER_TEMP/vex" --strip-components=1
           echo "$RUNNER_TEMP/vex/bin" >> "$GITHUB_PATH"
+          echo "VEX_CC=zig" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/vex/bin/vex" --version
           "$RUNNER_TEMP/vex/bin/vmm" --version
+          "$RUNNER_TEMP/vex/bin/vex" toolchain install
 
       - name: Cache llama.cpp & native builds
         uses: actions/cache@v4
