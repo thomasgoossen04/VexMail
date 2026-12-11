@@ -1,0 +1,871 @@
+module webmail.server;
+
+import store.settings;
+import store.settings.SettingsStore;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto;
+import std.crypto.hmac;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.hex;
+import std.encoding.url;
+import std.fmt;
+import std.http;
+import std.http.Headers;
+import std.http.Method;
+import std.http.Request;
+import std.http.Response;
+import std.io;
+import std.log;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.signal;
+import std.string as str;
+import std.string.builder;
+import std.testing;
+import std.time;
+import store.db;
+import store.db.MailDb;
+import ui;
+import ui.cx.Cx;
+import ui.draw.DrawList;
+import ui.theme.Theme;
+import uic.theme as uic_theme;
+import views.shell;
+import views.shell.VexMailView;
+
+string SESSION_COOKIE = "vexmail_session";
+string CSRF_COOKIE = "vexmail_csrf";
+string CSRF_HEADER = "x-csrf-token";
+
+i64 SESSION_IDLE_SECS = 86400;
+i64 SESSION_ABS_SECS = 604800;
+u32 RATE_LIMIT_MAX_FAILURES = 5;
+i64 RATE_LIMIT_WINDOW_SECS = 60;
+
+struct ActiveSession {
+    string id;
+    i64 created_at;
+    i64 last_seen_at;
+}
+
+struct RateLimitEntry {
+    string ip;
+    u32 failures;
+    i64 window_start;
+}
+
+pub struct ServerState {
+    pub mut Allocator alloc;
+    pub mut SettingsStore* settings;
+    pub mut VexMailView* view;
+    pub Theme theme;
+    pub Cx cx;
+    pub DrawList dl;
+    pub f32 viewport_w;
+    pub f32 viewport_h;
+    pub u32 pbkdf2_iterations;
+    List<ActiveSession> sessions;
+    List<RateLimitEntry> rate_limits;
+}
+
+/// Initializes webmail server state wrapping `view` and `settings`.
+pub ServerState create(
+    mut Allocator alloc,
+    mut SettingsStore* st,
+    mut VexMailView* view,
+    Theme theme,
+) {
+    mut Cx frame_cx = Cx.create(alloc, theme);
+    frame_cx.css_motion = true;
+    return ServerState {
+        alloc: alloc,
+        settings: st,
+        view: view,
+        theme: theme,
+        cx: frame_cx,
+        dl: DrawList.create(alloc),
+        viewport_w: 1280.0,
+        viewport_h: 820.0,
+        pbkdf2_iterations: settings.DEFAULT_PBKDF2_ITERATIONS,
+        sessions: list.create<ActiveSession>(alloc),
+        rate_limits: list.create<RateLimitEntry>(alloc),
+    };
+}
+
+/// Releases buffers owned by `ServerState`.
+pub void destroy(mut ServerState* self) {
+    ActiveSession[] s_items = self.sessions.items();
+    for (i in 0..s_items.len) {
+        free_owned_str(self.alloc, s_items[i].id);
+    }
+    self.sessions.destroy();
+
+    RateLimitEntry[] r_items = self.rate_limits.items();
+    for (i in 0..r_items.len) {
+        free_owned_str(self.alloc, r_items[i].ip);
+    }
+    self.rate_limits.destroy();
+    self.cx.destroy();
+    self.dl.destroy();
+}
+
+void free_owned_str(mut Allocator alloc, string s) {
+    if (s.len > 0) {
+        mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+    }
+}
+
+mut u8[] clone_bytes(mut Allocator alloc, string s) {
+    if (s.len == 0) {
+        mut u8[] one = mem.alloc_slice<u8>(alloc, 1).expect("oom");
+        return @slice(&mut one[0], 0);
+    }
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(buf, str.as_bytes(s));
+    return buf;
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = clone_bytes(alloc, s);
+    return str.from_bytes(buf);
+}
+
+string random_hex_token(mut Allocator alloc) {
+    mut u8[24] raw = [];
+    _ = crypto.fill_random(&mut raw);
+    string tok = hex.encode_alloc(alloc, raw) ?? "0000000000000000";
+    crypto.secure_zero(&mut raw);
+    return tok;
+}
+
+/// Signs a cookie value as `<payload_b64>.<hmac_sha256_b64>` (URL-safe, no padding).
+string sign_cookie_value(mut Allocator alloc, string payload, u8[] secret) {
+    mut u8[256] payload_b64_buf = [];
+    mut u8[64] sig_b64_buf = [];
+    string p_b64 = base64.encode(str.as_bytes(payload), &mut payload_b64_buf, base64.Variant.UrlSafeNoPad);
+    sha256.Digest mac = hmac.sha256(secret, str.as_bytes(p_b64));
+    string s_b64 = base64.encode(mac.bytes, &mut sig_b64_buf, base64.Variant.UrlSafeNoPad);
+    return fmt.format(alloc, "{}.{}", [fmt.s(p_b64), fmt.s(s_b64)]).expect("oom");
+}
+
+/// Verifies a signed cookie value in constant time and returns the decoded payload.
+Option<string> verify_cookie_value(mut Allocator alloc, string cookie_val, u8[] secret) {
+    Option<str.Pair> split = str.split_once(cookie_val, ".");
+    if (split.is_none()) return none();
+    str.Pair pair = split.unwrap();
+    string p_b64 = pair.first;
+    string s_b64 = pair.second;
+
+    mut u8[64] sig_bytes = [];
+    usize sig_len = base64.decode(s_b64, &mut sig_bytes, base64.Variant.UrlSafeNoPad) catch return none();
+    if (sig_len != 32) return none();
+
+    if (!hmac.verify_sha256(secret, str.as_bytes(p_b64), sig_bytes[0..32])) {
+        return none();
+    }
+
+    mut u8[] out = mem.alloc_slice<u8>(alloc, p_b64.len + 1) catch return none();
+    usize n = base64.decode(p_b64, out, base64.Variant.UrlSafeNoPad) catch return none();
+    return some(str.from_bytes(out[0..n]));
+}
+
+string path_only(string target) {
+    Option<str.Pair> p = str.split_once(target, "?");
+    if (p.is_some()) {
+        return p.unwrap().first;
+    }
+    return target;
+}
+
+Option<string> extract_cookie(Headers* headers, string name) {
+    Option<string> hdr = headers.get("cookie");
+    if (hdr.is_none()) return none();
+    mut str.SplitIter it = str.split(hdr.unwrap(), ";");
+    while (true) {
+        Option<string> part_opt = it.next();
+        if (part_opt.is_none()) break;
+        string part = str.trim(part_opt.unwrap());
+        Option<str.Pair> kv = str.split_once(part, "=");
+        if (kv.is_some()) {
+            str.Pair pair = kv.unwrap();
+            if (str.trim(pair.first) == name) {
+                return some(str.trim(pair.second));
+            }
+        }
+    }
+    return none();
+}
+
+Option<string> form_field(mut Allocator alloc, string body, string key) {
+    Option<string> raw = url.query_get(body, key);
+    if (raw.is_none()) return none();
+    string encoded = raw.unwrap();
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, encoded.len + 1) catch return none();
+    usize n = url.decode_form(encoded, buf) catch return none();
+    return some(str.from_bytes(buf[0..n]));
+}
+
+string build_cookie_header(
+    mut Allocator alloc,
+    string name,
+    string value,
+    u64 max_age,
+    bool http_only,
+    bool secure,
+) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = sb.append(name);
+    _ = sb.append("=");
+    _ = sb.append(value);
+    _ = sb.append("; Path=/; SameSite=Lax; Max-Age=");
+    mut u8[32] num_buf = [];
+    _ = sb.append(fmt.bufprint(&mut num_buf, "{}", [fmt.u(max_age)]));
+    if (http_only) {
+        _ = sb.append("; HttpOnly");
+    }
+    if (secure) {
+        _ = sb.append("; Secure");
+    }
+    return sb.finish();
+}
+
+bool is_rate_limited(mut ServerState* self, string ip, i64 now) {
+    mut RateLimitEntry[] entries = self.rate_limits.items_mut();
+    for (i in 0..entries.len) {
+        if (entries[i].ip == ip) {
+            if (now - entries[i].window_start >= RATE_LIMIT_WINDOW_SECS) {
+                entries[i].failures = 0;
+                entries[i].window_start = now;
+                return false;
+            }
+            return entries[i].failures >= RATE_LIMIT_MAX_FAILURES;
+        }
+    }
+    return false;
+}
+
+void record_login_failure(mut ServerState* self, string ip, i64 now) {
+    mut RateLimitEntry[] entries = self.rate_limits.items_mut();
+    for (i in 0..entries.len) {
+        if (entries[i].ip == ip) {
+            if (now - entries[i].window_start >= RATE_LIMIT_WINDOW_SECS) {
+                entries[i].failures = 1;
+                entries[i].window_start = now;
+            } else {
+                entries[i].failures += 1;
+            }
+            return;
+        }
+    }
+    _ = self.rate_limits.push(RateLimitEntry {
+        ip: clone_str(self.alloc, ip),
+        failures: 1,
+        window_start: now,
+    });
+}
+
+void clear_login_failures(mut ServerState* self, string ip) {
+    mut RateLimitEntry[] entries = self.rate_limits.items_mut();
+    for (i in 0..entries.len) {
+        if (entries[i].ip == ip) {
+            entries[i].failures = 0;
+            return;
+        }
+    }
+}
+
+string create_session_id(mut ServerState* self, i64 now) {
+    string sid = random_hex_token(self.alloc);
+    _ = self.sessions.push(ActiveSession {
+        id: sid,
+        created_at: now,
+        last_seen_at: now,
+    });
+    return sid;
+}
+
+bool validate_and_touch_session(mut ServerState* self, string sid, i64 now) {
+    mut Option<usize> expired_idx = none();
+    mut bool matched = false;
+    {
+        mut ActiveSession[] items = self.sessions.items_mut();
+        for (i in 0..items.len) {
+            if (crypto.constant_time_eq(str.as_bytes(items[i].id), str.as_bytes(sid))) {
+                if (now - items[i].last_seen_at > SESSION_IDLE_SECS || now - items[i].created_at > SESSION_ABS_SECS) {
+                    expired_idx = some(i);
+                } else {
+                    items[i].last_seen_at = now;
+                    matched = true;
+                }
+                break;
+            }
+        }
+    }
+    if (expired_idx.is_some()) {
+        usize idx = expired_idx.unwrap();
+        string old_id = self.sessions.items()[idx].id;
+        _ = self.sessions.swap_remove(idx);
+        free_owned_str(self.alloc, old_id);
+        return false;
+    }
+    return matched;
+}
+
+void revoke_session_id(mut ServerState* self, string sid) {
+    mut Option<usize> found_idx = none();
+    {
+        ActiveSession[] items = self.sessions.items();
+        for (i in 0..items.len) {
+            if (crypto.constant_time_eq(str.as_bytes(items[i].id), str.as_bytes(sid))) {
+                found_idx = some(i);
+                break;
+            }
+        }
+    }
+    if (found_idx.is_some()) {
+        usize idx = found_idx.unwrap();
+        string old_id = self.sessions.items()[idx].id;
+        _ = self.sessions.swap_remove(idx);
+        free_owned_str(self.alloc, old_id);
+    }
+}
+
+Option<string> authenticated_session_id(mut ServerState* self, Request* req, mut Allocator scratch, i64 now) {
+    Option<string> raw_cookie = extract_cookie(&req.headers, SESSION_COOKIE);
+    if (raw_cookie.is_none()) return none();
+    u8[] secret = str.as_bytes(self.settings.value.web_session_secret);
+    if (secret.len == 0) return none();
+    Option<string> sid_opt = verify_cookie_value(scratch, raw_cookie.unwrap(), secret);
+    if (sid_opt.is_none()) return none();
+    string sid = sid_opt.unwrap();
+    if (!validate_and_touch_session(self, sid, now)) {
+        return none();
+    }
+    return some(sid);
+}
+
+bool verify_csrf(Request* req, string form_csrf) {
+    Option<string> cookie_tok = extract_cookie(&req.headers, CSRF_COOKIE);
+    if (cookie_tok.is_none()) return false;
+    string expected = cookie_tok.unwrap();
+    if (expected.len == 0) return false;
+
+    Option<string> hdr = req.headers.get(CSRF_HEADER);
+    if (hdr.is_some()) {
+        if (crypto.constant_time_eq(str.as_bytes(hdr.unwrap()), str.as_bytes(expected))) {
+            return true;
+        }
+    }
+    if (form_csrf.len > 0 && crypto.constant_time_eq(str.as_bytes(form_csrf), str.as_bytes(expected))) {
+        return true;
+    }
+    return false;
+}
+
+Response make_response(mut Allocator alloc, u16 status, string content_type, string body) {
+    mut Headers hdrs = http.headers_create(alloc);
+    _ = hdrs.set("Content-Type", content_type);
+    _ = hdrs.set("X-Frame-Options", "DENY");
+    _ = hdrs.set("X-Content-Type-Options", "nosniff");
+    _ = hdrs.set("Referrer-Policy", "same-origin");
+    return Response {
+        version: http.HTTP_1_1,
+        status: http.StatusCode { code: status },
+        headers: hdrs,
+        body: clone_bytes(alloc, body),
+    };
+}
+
+Response make_redirect(mut Allocator alloc, string location) {
+    mut Response resp = make_response(alloc, 302, "text/plain; charset=utf-8", "");
+    _ = resp.headers.set("Location", location);
+    return resp;
+}
+
+string render_auth_page(
+    mut Allocator alloc,
+    string title,
+    string subtitle,
+    string action,
+    string button_label,
+    string csrf_token,
+    string error_msg,
+    bool show_confirm,
+) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = sb.append("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    _ = sb.append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    _ = sb.append("<title>");
+    _ = sb.append(title);
+    _ = sb.append(" — VexMail</title><style>");
+    _ = sb.append("body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;");
+    _ = sb.append("background:#0b0c10;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif;}");
+    _ = sb.append(".card{width:100%;max-width:380px;background:#14161c;border:1px solid #262934;");
+    _ = sb.append("border-radius:12px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,.45);}");
+    _ = sb.append("h1{margin:0 0 6px;font-size:22px;font-weight:600;}");
+    _ = sb.append("p.sub{margin:0 0 20px;color:#9ca3af;font-size:14px;}");
+    _ = sb.append("label{display:block;font-size:13px;color:#cbd5e1;margin:12px 0 6px;}");
+    _ = sb.append("input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;");
+    _ = sb.append("border:1px solid #303442;background:#0d0f14;color:#f8fafc;font-size:14px;}");
+    _ = sb.append("button{margin-top:20px;width:100%;padding:11px;border:0;border-radius:8px;");
+    _ = sb.append("background:#4f46e5;color:#fff;font-size:14px;font-weight:600;cursor:pointer;}");
+    _ = sb.append("button:hover{background:#4338ca;}");
+    _ = sb.append(".err{margin-bottom:14px;padding:10px 12px;border-radius:8px;background:#3b1518;");
+    _ = sb.append("border:1px solid #7f1d1d;color:#fecaca;font-size:13px;}");
+    _ = sb.append("</style></head><body><div class=\"card\"><h1>");
+    _ = sb.append(title);
+    _ = sb.append("</h1><p class=\"sub\">");
+    _ = sb.append(subtitle);
+    _ = sb.append("</p>");
+    if (error_msg.len > 0) {
+        _ = sb.append("<div class=\"err\">");
+        _ = sb.append(error_msg);
+        _ = sb.append("</div>");
+    }
+    _ = sb.append("<form method=\"POST\" action=\"");
+    _ = sb.append(action);
+    _ = sb.append("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+    _ = sb.append(csrf_token);
+    _ = sb.append("\"><label for=\"password\">Password</label>");
+    _ = sb.append("<input id=\"password\" name=\"password\" type=\"password\" required minlength=\"8\" autofocus>");
+    if (show_confirm) {
+        _ = sb.append("<label for=\"confirm\">Confirm Password</label>");
+        _ = sb.append("<input id=\"confirm\" name=\"confirm\" type=\"password\" required minlength=\"8\">");
+    }
+    _ = sb.append("<button type=\"submit\">");
+    _ = sb.append(button_label);
+    _ = sb.append("</button></form></div></body></html>");
+    return sb.finish();
+}
+
+string inject_webmail_chrome(mut Allocator alloc, string html, string csrf_token) {
+    mut builder.StringBuilder inject = builder.create(alloc);
+    _ = inject.append("<form method=\"POST\" action=\"/logout\" style=\"position:fixed;bottom:12px;right:16px;z-index:9999;\">");
+    _ = inject.append("<input type=\"hidden\" name=\"csrf\" value=\"");
+    _ = inject.append(csrf_token);
+    _ = inject.append("\"><button type=\"submit\" style=\"padding:6px 12px;border-radius:6px;border:1px solid #334155;");
+    _ = inject.append("background:#1e293b;color:#e2e8f0;font-size:12px;cursor:pointer;\">Sign Out</button></form>");
+    _ = inject.append("<script>(function(){var f=window.fetch;if(!f)return;window.fetch=function(u,o){");
+    _ = inject.append("if(typeof u==='string'&&u.indexOf('/_ui/event')===0){o=o||{};var h=new Headers(o.headers||{});");
+    _ = inject.append("var m=document.cookie.match(/(?:^|; )vexmail_csrf=([^;]+)/);");
+    _ = inject.append("if(m)h.set('X-CSRF-Token',decodeURIComponent(m[1]));o.headers=h;}");
+    _ = inject.append("return f.call(this,u,o);};})();</script>");
+    string inject_str = inject.finish();
+
+    mut builder.StringBuilder sb = builder.create(alloc);
+    Option<usize> idx = str.rfind(html, "</body>");
+    if (idx.is_some()) {
+        usize pos = idx.unwrap();
+        _ = sb.append(str.slice(html, 0, pos));
+        _ = sb.append(inject_str);
+        _ = sb.append(str.slice(html, pos, html.len));
+        return sb.finish();
+    }
+    _ = sb.append(html);
+    _ = sb.append(inject_str);
+    return sb.finish();
+}
+
+/// Pure HTTP request dispatcher for VexMail webmail (used by both the TCP server and unit tests).
+pub Response handle_request(
+    mut ServerState* self,
+    Request* req,
+    string remote_ip,
+    mut Allocator req_alloc,
+) {
+    string path = path_only(req.target);
+    i64 now = time.unix_time().as_secs() as i64;
+    bool has_password = self.settings.value.web_password_hash.len > 0;
+    bool secure = self.settings.value.web_secure_cookie;
+
+    // --- /setup (active only when no password is configured) ---
+    if (path == "/setup") {
+        if (has_password) {
+            if (req.method == Method.Get) {
+                return make_redirect(req_alloc, "/login");
+            }
+            return make_response(req_alloc, 403, "text/plain; charset=utf-8", "Setup already completed.");
+        }
+        if (req.method == Method.Get) {
+            string csrf = random_hex_token(req_alloc);
+            string html = render_auth_page(
+                req_alloc,
+                "First-Run Setup",
+                "Set your VexMail webmail password (at least 8 characters).",
+                "/setup",
+                "Save Password",
+                csrf,
+                "",
+                true,
+            );
+            mut Response resp = make_response(req_alloc, 200, "text/html; charset=utf-8", html);
+            _ = resp.headers.append("Set-Cookie", build_cookie_header(req_alloc, CSRF_COOKIE, csrf, 3600, false, secure));
+            return resp;
+        }
+        if (req.method == Method.Post) {
+            string body_str = str.from_bytes(req.body);
+            string form_csrf = form_field(req_alloc, body_str, "csrf") ?? "";
+            if (!verify_csrf(req, form_csrf)) {
+                return make_response(req_alloc, 403, "text/plain; charset=utf-8", "Invalid CSRF token.");
+            }
+            string pw = form_field(req_alloc, body_str, "password") ?? "";
+            string confirm = form_field(req_alloc, body_str, "confirm") ?? "";
+            string csrf = extract_cookie(&req.headers, CSRF_COOKIE) ?? random_hex_token(req_alloc);
+
+            if (pw.len < settings.MIN_PASSWORD_LEN) {
+                string html = render_auth_page(
+                    req_alloc, "First-Run Setup", "Set your VexMail webmail password.",
+                    "/setup", "Save Password", csrf, "Password must be at least 8 characters.", true,
+                );
+                return make_response(req_alloc, 400, "text/html; charset=utf-8", html);
+            }
+            if (pw != confirm) {
+                string html = render_auth_page(
+                    req_alloc, "First-Run Setup", "Set your VexMail webmail password.",
+                    "/setup", "Save Password", csrf, "Passwords do not match.", true,
+                );
+                return make_response(req_alloc, 400, "text/html; charset=utf-8", html);
+            }
+
+            string hashed = settings.hash_password_with_iterations(self.alloc, pw, self.pbkdf2_iterations) catch {
+                return make_response(req_alloc, 500, "text/plain; charset=utf-8", "Failed to hash password.");
+            };
+            self.settings.value.web_password_hash = hashed;
+            _ = settings.ensure_session_secret(self.settings, self.alloc);
+            _ = self.settings.save(req_alloc);
+            return make_redirect(req_alloc, "/login?setup=ok");
+        }
+        return make_response(req_alloc, 405, "text/plain; charset=utf-8", "Method Not Allowed");
+    }
+
+    // --- /login ---
+    if (path == "/login") {
+        if (!has_password) {
+            return make_redirect(req_alloc, "/setup");
+        }
+        if (req.method == Method.Get) {
+            string csrf = random_hex_token(req_alloc);
+            string html = render_auth_page(
+                req_alloc,
+                "Sign in to VexMail",
+                "Enter your password to access your mailbox.",
+                "/login",
+                "Sign In",
+                csrf,
+                "",
+                false,
+            );
+            mut Response resp = make_response(req_alloc, 200, "text/html; charset=utf-8", html);
+            _ = resp.headers.append("Set-Cookie", build_cookie_header(req_alloc, CSRF_COOKIE, csrf, 3600, false, secure));
+            return resp;
+        }
+        if (req.method == Method.Post) {
+            if (is_rate_limited(self, remote_ip, now)) {
+                return make_response(req_alloc, 429, "text/plain; charset=utf-8", "Too many failed login attempts. Try again later.");
+            }
+            string body_str = str.from_bytes(req.body);
+            string form_csrf = form_field(req_alloc, body_str, "csrf") ?? "";
+            if (!verify_csrf(req, form_csrf)) {
+                return make_response(req_alloc, 403, "text/plain; charset=utf-8", "Invalid CSRF token.");
+            }
+            string pw = form_field(req_alloc, body_str, "password") ?? "";
+            if (!settings.verify_password(pw, self.settings.value.web_password_hash)) {
+                record_login_failure(self, remote_ip, now);
+                string csrf = extract_cookie(&req.headers, CSRF_COOKIE) ?? random_hex_token(req_alloc);
+                string html = render_auth_page(
+                    req_alloc,
+                    "Sign in to VexMail",
+                    "Enter your password to access your mailbox.",
+                    "/login",
+                    "Sign In",
+                    csrf,
+                    "Invalid password.",
+                    false,
+                );
+                return make_response(req_alloc, 401, "text/html; charset=utf-8", html);
+            }
+
+            clear_login_failures(self, remote_ip);
+            string sid = create_session_id(self, now);
+            string signed = sign_cookie_value(
+                req_alloc,
+                sid,
+                str.as_bytes(self.settings.value.web_session_secret),
+            );
+            string new_csrf = random_hex_token(req_alloc);
+
+            mut Response resp = make_redirect(req_alloc, "/");
+            _ = resp.headers.append(
+                "Set-Cookie",
+                build_cookie_header(req_alloc, SESSION_COOKIE, signed, SESSION_IDLE_SECS as u64, true, secure),
+            );
+            _ = resp.headers.append(
+                "Set-Cookie",
+                build_cookie_header(req_alloc, CSRF_COOKIE, new_csrf, SESSION_IDLE_SECS as u64, false, secure),
+            );
+            return resp;
+        }
+        return make_response(req_alloc, 405, "text/plain; charset=utf-8", "Method Not Allowed");
+    }
+
+    // --- /logout ---
+    if (path == "/logout" && req.method == Method.Post) {
+        string body_str = str.from_bytes(req.body);
+        string form_csrf = form_field(req_alloc, body_str, "csrf") ?? "";
+        if (!verify_csrf(req, form_csrf)) {
+            return make_response(req_alloc, 403, "text/plain; charset=utf-8", "Invalid CSRF token.");
+        }
+        Option<string> sid_opt = authenticated_session_id(self, req, req_alloc, now);
+        if (sid_opt.is_some()) {
+            revoke_session_id(self, sid_opt.unwrap());
+        }
+        mut Response resp = make_redirect(req_alloc, "/login");
+        _ = resp.headers.append(
+            "Set-Cookie",
+            build_cookie_header(req_alloc, SESSION_COOKIE, "", 0, true, secure),
+        );
+        return resp;
+    }
+
+    // --- Authenticated GET / ---
+    if (path == "/" && req.method == Method.Get) {
+        if (!has_password) {
+            return make_redirect(req_alloc, "/setup");
+        }
+        if (authenticated_session_id(self, req, req_alloc, now).is_none()) {
+            return make_redirect(req_alloc, "/login");
+        }
+
+        // Prime Cx hit table for interactive SSR events, then render full HTML document.
+        _ = ui.handle_ssr_event(self.view, &mut self.cx, &mut self.dl, self.viewport_w, self.viewport_h, "");
+        string doc = ui.render_static_html(self.view, self.theme, "VexMail", self.viewport_w, self.viewport_h, true);
+        string csrf = extract_cookie(&req.headers, CSRF_COOKIE) ?? random_hex_token(req_alloc);
+        string full_html = inject_webmail_chrome(req_alloc, doc, csrf);
+        mut Response resp = make_response(req_alloc, 200, "text/html; charset=utf-8", full_html);
+        if (extract_cookie(&req.headers, CSRF_COOKIE).is_none()) {
+            _ = resp.headers.append(
+                "Set-Cookie",
+                build_cookie_header(req_alloc, CSRF_COOKIE, csrf, SESSION_IDLE_SECS as u64, false, secure),
+            );
+        }
+        return resp;
+    }
+
+    // --- Authenticated POST /_ui/event ---
+    if (path == "/_ui/event" && req.method == Method.Post) {
+        if (!has_password || authenticated_session_id(self, req, req_alloc, now).is_none()) {
+            return make_response(req_alloc, 401, "text/plain; charset=utf-8", "Unauthorized");
+        }
+        if (!verify_csrf(req, "")) {
+            return make_response(req_alloc, 403, "text/plain; charset=utf-8", "Invalid CSRF token.");
+        }
+        string payload = str.from_bytes(req.body);
+        string fragment = ui.handle_ssr_event(self.view, &mut self.cx, &mut self.dl, self.viewport_w, self.viewport_h, payload);
+        return make_response(req_alloc, 200, "text/html; charset=utf-8", fragment);
+    }
+
+    return make_response(req_alloc, 404, "text/plain; charset=utf-8", "Not Found");
+}
+
+/// Runs the authenticated Web SSR HTTP server on `bind_host:port` until shutdown signal.
+pub Status<io.IoError> serve(mut ServerState* state, string bind_host, u16 port) {
+    net.IpAddr ip = net.parse_ip(bind_host) ?? net.localhost_v4();
+    net.SocketAddr addr = net.socket_addr(ip, port);
+    mut net.TcpListener listener = try net.listen(addr);
+    defer listener.close();
+
+    _ = signal.install_shutdown();
+
+    mut u8[128] msg_buf = [];
+    string start_msg = fmt.bufprint(
+        &mut msg_buf,
+        "VexMail Web SSR listening on http://{}:{}",
+        [fmt.s(bind_host), fmt.u(port as u64)],
+    );
+    io.println(start_msg);
+    log.info(start_msg);
+
+    mut HeapAllocator req_heap = HeapAllocator {};
+    while (!signal.any_shutdown()) {
+        mut net.TcpStream conn = listener.accept() catch (e) {
+            if (e == io.IoError.Interrupted) continue;
+            return Status.Err { error: e };
+        };
+        defer conn.close();
+        _ = conn.set_read_timeout(some(time.from_secs(15)));
+        _ = conn.set_write_timeout(some(time.from_secs(15)));
+
+        mut u8[64] ip_buf = [];
+        mut string remote_ip = "unknown";
+        Result<net.SocketAddr, io.IoError> peer = conn.peer_addr();
+        if (peer.is_ok()) {
+            net.SocketAddr sa = peer.unwrap();
+            remote_ip = sa.ip.to_text(&mut ip_buf);
+        }
+
+        mut ArenaAllocator req_arena = ArenaAllocator { child: &mut req_heap };
+        defer req_arena.destroy();
+
+        mut Request req = http.read_request(&mut req_arena, &mut conn, http.default_limits()) catch {
+            continue;
+        };
+        Response resp = handle_request(state, &req, remote_ip, &mut req_arena);
+        _ = http.write_response(&mut conn, &resp);
+    }
+
+    return Status.Ok;
+}
+
+// --- Unit Tests ---
+
+Request make_test_req(mut Allocator alloc, Method method, string target, string cookie, string csrf_hdr, string body) {
+    mut Headers hdrs = http.headers_create(alloc);
+    if (cookie.len > 0) _ = hdrs.set("Cookie", cookie);
+    if (csrf_hdr.len > 0) _ = hdrs.set("X-CSRF-Token", csrf_hdr);
+    return Request {
+        method: method,
+        target: target,
+        version: http.HTTP_1_1,
+        headers: hdrs,
+        body: clone_bytes(alloc, body),
+    };
+}
+
+Option<string> extract_set_cookie_val(mut Allocator alloc, Response* resp, string cookie_name) {
+    string prefix = fmt.format(alloc, "{}=", [fmt.s(cookie_name)]).unwrap();
+    for (i in 0..resp.headers.len()) {
+        http.Header h = resp.headers.at(i);
+        if (str.eq_ignore_ascii_case(h.name, "Set-Cookie")) {
+            Option<string> after = str.strip_prefix(h.value, prefix);
+            if (after.is_some()) {
+                string rest = after.unwrap();
+                Option<str.Pair> p = str.split_once(rest, ";");
+                if (p.is_some()) {
+                    return some(p.unwrap().first);
+                }
+                return some(rest);
+            }
+        }
+    }
+    return none();
+}
+
+test "web auth flow: setup, login, rate-limit, CSRF, SSR, logout" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-web").unwrap();
+    defer tmp.cleanup();
+
+    string cfg_path = settings.default_settings_path(tmp.path(), &mut arena).unwrap();
+    mut SettingsStore st = settings.load(cfg_path, &mut arena).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+
+    mut VexMailView view = shell.create(&mut arena, &mut mail_db, &mut st, tmp.path(), tmp.path(), true);
+    defer view.destroy();
+
+    mut ServerState srv = create(&mut heap, &mut st, &mut view, uic_theme.geist_dark());
+    defer srv.destroy();
+    srv.pbkdf2_iterations = 100;
+
+    // 1. No password configured yet: GET / redirects to /setup
+    Request r_root0 = make_test_req(&mut arena, Method.Get, "/", "", "", "");
+    Response resp_root0 = handle_request(&mut srv, &r_root0, "127.0.0.1", &mut arena);
+    assert_eq(resp_root0.status.code, 302 as u16);
+    assert_eq(resp_root0.headers.get("Location").unwrap(), "/setup");
+
+    // 2. GET /setup returns 200 and sets CSRF cookie
+    Request r_setup_get = make_test_req(&mut arena, Method.Get, "/setup", "", "", "");
+    Response resp_setup_get = handle_request(&mut srv, &r_setup_get, "127.0.0.1", &mut arena);
+    assert_eq(resp_setup_get.status.code, 200 as u16);
+    string setup_csrf = extract_set_cookie_val(&mut arena, &resp_setup_get, CSRF_COOKIE).unwrap();
+
+    // 3. POST /setup saves PBKDF2-SHA256 hash and redirects to /login
+    string setup_cookie = fmt.format(&mut arena, "{}={}", [fmt.s(CSRF_COOKIE), fmt.s(setup_csrf)]).unwrap();
+    string setup_body = fmt.format(&mut arena, "csrf={}&password=supersecret1&confirm=supersecret1", [fmt.s(setup_csrf)]).unwrap();
+    Request r_setup_post = make_test_req(&mut arena, Method.Post, "/setup", setup_cookie, "", setup_body);
+    Response resp_setup_post = handle_request(&mut srv, &r_setup_post, "127.0.0.1", &mut arena);
+    assert_eq(resp_setup_post.status.code, 302 as u16);
+    assert(st.value.web_password_hash.len > 0);
+    assert(st.value.web_session_secret.len >= 32);
+
+    // 4. Subsequent POST /setup is blocked (403)
+    Response resp_setup_again = handle_request(&mut srv, &r_setup_post, "127.0.0.1", &mut arena);
+    assert_eq(resp_setup_again.status.code, 403 as u16);
+
+    // 5. Unauthenticated GET / redirects to /login; POST /_ui/event returns 401
+    Response resp_unauth_root = handle_request(&mut srv, &r_root0, "127.0.0.1", &mut arena);
+    assert_eq(resp_unauth_root.status.code, 302 as u16);
+    assert_eq(resp_unauth_root.headers.get("Location").unwrap(), "/login");
+
+    Request r_ev_unauth = make_test_req(&mut arena, Method.Post, "/_ui/event", "", "", "click:1:0");
+    Response resp_ev_unauth = handle_request(&mut srv, &r_ev_unauth, "127.0.0.1", &mut arena);
+    assert_eq(resp_ev_unauth.status.code, 401 as u16);
+
+    // 6. Wrong password triggers 401 and rate-limit 429 after 5 attempts
+    Request r_login_get = make_test_req(&mut arena, Method.Get, "/login", "", "", "");
+    Response resp_login_get = handle_request(&mut srv, &r_login_get, "10.0.0.2", &mut arena);
+    assert_eq(resp_login_get.status.code, 200 as u16);
+    string login_csrf = extract_set_cookie_val(&mut arena, &resp_login_get, CSRF_COOKIE).unwrap();
+    string login_cookie = fmt.format(&mut arena, "{}={}", [fmt.s(CSRF_COOKIE), fmt.s(login_csrf)]).unwrap();
+    string bad_body = fmt.format(&mut arena, "csrf={}&password=wrongpassword", [fmt.s(login_csrf)]).unwrap();
+    Request r_bad_login = make_test_req(&mut arena, Method.Post, "/login", login_cookie, "", bad_body);
+
+    for (_ in 0..5) {
+        Response r = handle_request(&mut srv, &r_bad_login, "10.0.0.2", &mut arena);
+        assert_eq(r.status.code, 401 as u16);
+    }
+    Response r_limited = handle_request(&mut srv, &r_bad_login, "10.0.0.2", &mut arena);
+    assert_eq(r_limited.status.code, 429 as u16);
+
+    // 7. Valid login from another IP succeeds and sets HttpOnly session cookie + CSRF cookie
+    string good_body = fmt.format(&mut arena, "csrf={}&password=supersecret1", [fmt.s(login_csrf)]).unwrap();
+    Request r_good_login = make_test_req(&mut arena, Method.Post, "/login", login_cookie, "", good_body);
+    Response resp_login_ok = handle_request(&mut srv, &r_good_login, "127.0.0.1", &mut arena);
+    assert_eq(resp_login_ok.status.code, 302 as u16);
+    assert_eq(resp_login_ok.headers.get("Location").unwrap(), "/");
+
+    string sess_val = extract_set_cookie_val(&mut arena, &resp_login_ok, SESSION_COOKIE).unwrap();
+    string csrf_val = extract_set_cookie_val(&mut arena, &resp_login_ok, CSRF_COOKIE).unwrap();
+    string auth_cookie = fmt.format(
+        &mut arena,
+        "{}={}; {}={}",
+        [fmt.s(SESSION_COOKIE), fmt.s(sess_val), fmt.s(CSRF_COOKIE), fmt.s(csrf_val)],
+    ).unwrap();
+
+    // 8. Authenticated GET / renders VexMail SSR HTML
+    Request r_auth_root = make_test_req(&mut arena, Method.Get, "/", auth_cookie, "", "");
+    Response resp_auth_root = handle_request(&mut srv, &r_auth_root, "127.0.0.1", &mut arena);
+    assert_eq(resp_auth_root.status.code, 200 as u16);
+    assert(str.contains(str.from_bytes(resp_auth_root.body), "VexMail"));
+
+    // 9. POST /_ui/event without CSRF header -> 403; with CSRF header -> 200
+    Request r_ev_no_csrf = make_test_req(&mut arena, Method.Post, "/_ui/event", auth_cookie, "", "");
+    Response resp_ev_no_csrf = handle_request(&mut srv, &r_ev_no_csrf, "127.0.0.1", &mut arena);
+    assert_eq(resp_ev_no_csrf.status.code, 403 as u16);
+
+    Request r_ev_ok = make_test_req(&mut arena, Method.Post, "/_ui/event", auth_cookie, csrf_val, "");
+    Response resp_ev_ok = handle_request(&mut srv, &r_ev_ok, "127.0.0.1", &mut arena);
+    assert_eq(resp_ev_ok.status.code, 200 as u16);
+    assert(resp_ev_ok.body.len > 0);
+
+    // 10. POST /logout revokes session; subsequent GET / redirects to /login
+    Request r_logout = make_test_req(&mut arena, Method.Post, "/logout", auth_cookie, csrf_val, "");
+    Response resp_logout = handle_request(&mut srv, &r_logout, "127.0.0.1", &mut arena);
+    assert_eq(resp_logout.status.code, 302 as u16);
+
+    Response resp_after_logout = handle_request(&mut srv, &r_auth_root, "127.0.0.1", &mut arena);
+    assert_eq(resp_after_logout.status.code, 302 as u16);
+    assert_eq(resp_after_logout.headers.get("Location").unwrap(), "/login");
+}

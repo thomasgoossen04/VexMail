@@ -1,0 +1,411 @@
+module triage.worker;
+
+import ai.http_scorer.HttpScorer;
+import ai.llama_scorer;
+import ai.llama_scorer.LlamaScorer;
+import ai.scorer;
+import ai.scorer.AiError;
+import ai.scorer.MockScorer;
+import ai.scorer.ScoreInput;
+import ai.scorer.ScoreOutput;
+import model.AiScore;
+import model.Email;
+import model.EmailBody;
+import model.ScoreState;
+import std.bytes;
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string as str;
+import std.sync;
+import std.sync.Channel;
+import std.thread;
+import std.time;
+import store.db;
+import store.db.MailDb;
+import triage.rules;
+
+pub struct WorkerConfig {
+    pub string backend; // "http", "mock", "embedded"
+    pub string http_url;
+    pub string http_model;
+    pub string model_path;
+    pub u32 ai_threads;
+    pub int ai_gpu_layers;
+    pub u32 ai_ctx_size;
+    pub string ai_compute_mode;
+    pub string allowlist_csv;
+    pub string blocklist_csv;
+}
+
+enum TriageCmd {
+    ScoreEmail { u64 email_id },
+    Reload { WorkerConfig cfg },
+    Stop,
+}
+
+struct WorkerShared {
+    mut MailDb* db;
+    mut Allocator alloc;
+    Channel<TriageCmd> ch;
+    WorkerConfig cfg;
+    atomic<u64> pending;
+    atomic<u64> scored;
+    atomic<u64> version;
+}
+
+/// Background AI triage worker owning an OS thread and bounded `Channel` queue.
+pub struct TriageWorker {
+    mut WorkerShared* shared;
+    mut Allocator alloc;
+    Option<thread.Thread> handle;
+}
+
+string dup_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] b = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(b, str.as_bytes(s));
+    return str.from_bytes(b);
+}
+
+void free_str(mut Allocator alloc, string s) {
+    if (s.len > 0) {
+        mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+    }
+}
+
+WorkerConfig clone_cfg(mut Allocator alloc, WorkerConfig* c) {
+    return WorkerConfig {
+        backend: dup_str(alloc, c.backend),
+        http_url: dup_str(alloc, c.http_url),
+        http_model: dup_str(alloc, c.http_model),
+        model_path: dup_str(alloc, c.model_path),
+        ai_threads: c.ai_threads,
+        ai_gpu_layers: c.ai_gpu_layers,
+        ai_ctx_size: c.ai_ctx_size,
+        ai_compute_mode: dup_str(alloc, c.ai_compute_mode),
+        allowlist_csv: dup_str(alloc, c.allowlist_csv),
+        blocklist_csv: dup_str(alloc, c.blocklist_csv),
+    };
+}
+
+void free_cfg(mut Allocator alloc, WorkerConfig* c) {
+    free_str(alloc, c.backend);
+    free_str(alloc, c.http_url);
+    free_str(alloc, c.http_model);
+    free_str(alloc, c.model_path);
+    free_str(alloc, c.ai_compute_mode);
+    free_str(alloc, c.allowlist_csv);
+    free_str(alloc, c.blocklist_csv);
+}
+
+void score_one_email(mut WorkerShared* sh, mut LlamaScorer* llama, u64 email_id, mut Allocator scratch) {
+    Option<Email> e_opt = sh.db.get_email(email_id, scratch) ?? none<Email>();
+    if (e_opt.is_none()) return;
+    Email e = e_opt.unwrap();
+
+    i64 now = time.unix_time().as_secs() as i64;
+
+    // Fast-path: sender allowlist / blocklist bypasses LLM inference.
+    if (rules.sender_matches_list(e.from_addr, sh.cfg.allowlist_csv)) {
+        AiScore sc = AiScore {
+            email_id: email_id,
+            spam_pct: 0,
+            importance_pct: 95,
+            reason: "VIP sender (allowlist rule)",
+            state: ScoreState.Scored,
+            scored_at: now,
+        };
+        _ = sh.db.put_score(&sc);
+        _ = sh.scored.add(1);
+        _ = sh.version.add(1);
+        return;
+    }
+
+    if (rules.sender_matches_list(e.from_addr, sh.cfg.blocklist_csv)) {
+        AiScore sc = AiScore {
+            email_id: email_id,
+            spam_pct: 100,
+            importance_pct: 0,
+            reason: "Blocked sender (blocklist rule)",
+            state: ScoreState.Scored,
+            scored_at: now,
+        };
+        _ = sh.db.put_score(&sc);
+        _ = sh.scored.add(1);
+        _ = sh.version.add(1);
+        return;
+    }
+
+    mut string body_text = e.snippet;
+    Option<EmailBody> b_opt = sh.db.get_body(email_id, scratch) ?? none<EmailBody>();
+    if (b_opt.is_some() && b_opt.unwrap().plain_text.len > 0) {
+        body_text = b_opt.unwrap().plain_text;
+    }
+
+    ScoreInput inp = ScoreInput {
+        from_addr: e.from_addr,
+        from_name: e.from_name,
+        subject: e.subject,
+        auth_results: "",
+        body_excerpt: body_text,
+    };
+
+    mut Result<ScoreOutput, AiError> res = err(AiError.NotReady);
+    if (sh.cfg.backend == "embedded") {
+        if (sh.cfg.model_path.len > 0) {
+            if (!llama.is_ready() || llama.model_path != sh.cfg.model_path) {
+                llama.n_ctx = sh.cfg.ai_ctx_size;
+                llama.n_threads = sh.cfg.ai_threads;
+                llama.n_gpu_layers = sh.cfg.ai_gpu_layers;
+                llama.compute_mode = llama_scorer.compute_mode_from_str(sh.cfg.ai_compute_mode);
+                _ = llama.load_model(sh.cfg.model_path, scratch);
+            }
+            if (llama.is_ready()) {
+                res = llama.score(&inp, scratch);
+            }
+        }
+    } else if (sh.cfg.backend == "http" && sh.cfg.http_url.len > 0) {
+        mut HttpScorer hs = HttpScorer {
+            base_url: sh.cfg.http_url,
+            model_name: sh.cfg.http_model,
+            timeout_secs: 30,
+        };
+        res = hs.score(&inp, scratch);
+    } else {
+        mut MockScorer ms = MockScorer { ready: true };
+        res = ms.score(&inp, scratch);
+    }
+
+    if (res.is_ok()) {
+        ScoreOutput out = res.unwrap();
+        AiScore sc = AiScore {
+            email_id: email_id,
+            spam_pct: out.spam_pct,
+            importance_pct: out.importance_pct,
+            reason: out.reason,
+            state: ScoreState.Scored,
+            scored_at: now,
+        };
+        _ = sh.db.put_score(&sc);
+        _ = sh.scored.add(1);
+    } else {
+        AiScore sc = AiScore {
+            email_id: email_id,
+            spam_pct: 50,
+            importance_pct: 50,
+            reason: scorer.error_name(res.unwrap_err()),
+            state: ScoreState.Failed,
+            scored_at: now,
+        };
+        _ = sh.db.put_score(&sc);
+    }
+    _ = sh.version.add(1);
+}
+
+void worker_loop(mut void* arg) {
+    mut WorkerShared* sh = arg as mut WorkerShared*;
+    mut HeapAllocator loop_heap = HeapAllocator {};
+    mut LlamaScorer llama = llama_scorer.create(
+        sh.cfg.ai_ctx_size,
+        sh.cfg.ai_threads,
+        sh.cfg.ai_gpu_layers,
+        llama_scorer.compute_mode_from_str(sh.cfg.ai_compute_mode),
+    );
+    defer llama.destroy();
+
+    while (true) {
+        Option<TriageCmd> cmd_opt = sh.ch.recv();
+        if (cmd_opt.is_none()) break;
+
+        mut bool should_stop = false;
+        match (cmd_opt.unwrap()) {
+            TriageCmd.Stop => {
+                should_stop = true;
+            }
+            TriageCmd.Reload { cfg } => {
+                bool model_changed =
+                    cfg.backend != sh.cfg.backend ||
+                    cfg.model_path != sh.cfg.model_path ||
+                    cfg.ai_threads != sh.cfg.ai_threads ||
+                    cfg.ai_gpu_layers != sh.cfg.ai_gpu_layers ||
+                    cfg.ai_ctx_size != sh.cfg.ai_ctx_size ||
+                    cfg.ai_compute_mode != sh.cfg.ai_compute_mode;
+                free_cfg(sh.alloc, &mut sh.cfg);
+                sh.cfg = cfg;
+                if (model_changed) {
+                    llama.unload();
+                    llama.n_ctx = sh.cfg.ai_ctx_size;
+                    llama.n_threads = sh.cfg.ai_threads;
+                    llama.n_gpu_layers = sh.cfg.ai_gpu_layers;
+                    llama.compute_mode = llama_scorer.compute_mode_from_str(sh.cfg.ai_compute_mode);
+                }
+                _ = sh.version.add(1);
+            }
+            TriageCmd.ScoreEmail { email_id } => {
+                mut ArenaAllocator scratch = ArenaAllocator { child: &mut loop_heap };
+                score_one_email(sh, &mut llama, email_id, &mut scratch);
+                scratch.destroy();
+                if (sh.pending.load(MemoryOrder.acquire) > 0) {
+                    _ = sh.pending.sub(1);
+                }
+            }
+        }
+        if (should_stop) break;
+    }
+}
+
+/// Starts a background `TriageWorker` thread.
+pub Result<TriageWorker, thread.ThreadError> start(
+    mut Allocator alloc,
+    mut MailDb* db,
+    WorkerConfig initial_cfg,
+) {
+    mut Channel<TriageCmd> ch = sync.create_channel<TriageCmd>(alloc, 256) catch {
+        return err(thread.ThreadError.OutOfMemory);
+    };
+    mut WorkerShared* sh = mem.create<WorkerShared>(alloc) catch {
+        ch.destroy();
+        return err(thread.ThreadError.OutOfMemory);
+    };
+    sh.db = db;
+    sh.alloc = alloc;
+    sh.ch = ch;
+    sh.cfg = clone_cfg(alloc, &initial_cfg);
+    sh.pending.store(0, MemoryOrder.relaxed);
+    sh.scored.store(0, MemoryOrder.relaxed);
+    sh.version.store(0, MemoryOrder.relaxed);
+
+    thread.Thread th = thread.spawn(alloc, worker_loop, sh as mut void*) catch (e) {
+        free_cfg(alloc, &mut sh.cfg);
+        sh.ch.destroy();
+        mem.destroy(alloc, sh);
+        return err(e);
+    };
+
+    return ok(TriageWorker {
+        shared: sh,
+        alloc: alloc,
+        handle: some(th),
+    });
+}
+
+/// Enqueues `email_id` for background AI screening (non-blocking).
+pub bool enqueue(TriageWorker* self, u64 email_id) {
+    Status<sync.ChannelError> s = self.shared.ch.try_send(TriageCmd.ScoreEmail { email_id: email_id });
+    if (s.is_ok()) {
+        _ = self.shared.pending.add(1);
+        return true;
+    }
+    return false;
+}
+
+/// Hot-reloads the worker's AI backend & allowlist/blocklist without restarting the thread.
+pub void reload_config(TriageWorker* self, WorkerConfig new_cfg) {
+    WorkerConfig cloned = clone_cfg(self.alloc, &new_cfg);
+    Status<sync.ChannelError> s = self.shared.ch.try_send(TriageCmd.Reload { cfg: cloned });
+    if (s.is_err()) {
+        mut WorkerConfig drop_c = cloned;
+        free_cfg(self.alloc, &mut drop_c);
+    }
+}
+
+/// Number of emails currently waiting or being screened.
+pub u64 pending_count(TriageWorker* self) {
+    return self.shared.pending.load(MemoryOrder.acquire);
+}
+
+/// Monotonic version counter bumped whenever new AI scores are written to `MailDb`.
+pub u64 state_version(TriageWorker* self) {
+    return self.shared.version.load(MemoryOrder.acquire);
+}
+
+/// Gracefully stops the background thread and releases all resources.
+pub void stop(mut TriageWorker* self) {
+    _ = self.shared.ch.try_send(TriageCmd.Stop);
+    self.shared.ch.close();
+    if (self.handle.is_some()) {
+        mut thread.Thread th = self.handle.take().unwrap();
+        th.join();
+    }
+    free_cfg(self.alloc, &mut self.shared.cfg);
+    self.shared.ch.destroy();
+    mem.destroy(self.alloc, self.shared);
+}
+
+test "TriageWorker screens queued emails in background and supports hot reload" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+
+    Email e1 = Email {
+        id: 101,
+        account_id: 1,
+        folder: "INBOX",
+        uid: 1,
+        from_addr: "ceo@vip.io",
+        from_name: "CEO",
+        to_addr: "you@vexmail.local",
+        subject: "Quick sync",
+        snippet: "Let's talk",
+        date_unix: 1700000000,
+        unread: true,
+    };
+    Email e2 = Email {
+        id: 102,
+        account_id: 1,
+        folder: "INBOX",
+        uid: 2,
+        from_addr: "deals@promo.biz",
+        from_name: "Promo",
+        to_addr: "you@vexmail.local",
+        subject: "ACT NOW: 90% OFF!",
+        snippet: "Claim your voucher",
+        date_unix: 1700000001,
+        unread: true,
+    };
+    mail_db.put_email(&e1).unwrap();
+    mail_db.put_email(&e2).unwrap();
+
+    WorkerConfig cfg = WorkerConfig {
+        backend: "mock",
+        http_url: "",
+        http_model: "",
+        allowlist_csv: "@vip.io",
+        blocklist_csv: "",
+    };
+
+    mut TriageWorker w = start(&mut heap, &mut mail_db, cfg).unwrap();
+    assert(w.enqueue(101));
+    assert(w.enqueue(102));
+
+    // Wait up to 2s for worker to finish both items
+    mut usize spins = 0;
+    while (w.state_version() < 2 && spins < 200) {
+        time.sleep(time.from_ms(10));
+        spins += 1;
+    }
+
+    // Hot-reload config cleanly
+    w.reload_config(WorkerConfig {
+        backend: "mock",
+        http_url: "",
+        http_model: "",
+        allowlist_csv: "",
+        blocklist_csv: "promo.biz",
+    });
+
+    w.stop();
+
+    AiScore s1 = mail_db.get_score(101, &mut arena).unwrap().unwrap();
+    assert_eq(s1.spam_pct, 0 as u8);
+    assert_eq(s1.importance_pct, 95 as u8);
+
+    AiScore s2 = mail_db.get_score(102, &mut arena).unwrap().unwrap();
+    assert(s2.spam_pct >= 71);
+}

@@ -1,0 +1,145 @@
+# Builds and publishes VexMail releases on pushes to `main` using a single Linux runner.
+#
+# Produces release archives + a `stable.json` manifest compatible with Vex's `update` package:
+#   feed_url = "https://github.com/thomasgoossen04/VexMail/releases/latest/download/{channel}.json"
+#
+# Optional repository secrets:
+#   - VEXMAIL_RELEASE_KEY : Ed25519 key JSON from `vxrelease keygen` to sign `stable.json`
+#   - MACOS_SDK_URL       : Optional tarball URL of a macOS SDK (for Cocoa/Metal cross-linking on Linux)
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Build & Release (Linux runner)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout VexMail
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build zip unzip pkg-config \
+            libvulkan-dev glslc libx11-dev libxkbcommon-dev libwayland-dev \
+            python3-cryptography
+
+      - name: Install Vex toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/thomasgoossen04/Vex/releases/latest/download/install.sh | sh
+          echo "$HOME/.vex/bin" >> "$GITHUB_PATH"
+          "$HOME/.vex/bin/vex" --version
+          "$HOME/.vex/bin/vmm" --version
+
+      - name: Cache llama.cpp & native builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/llama.cpp
+            native/build
+            native/build-*
+          key: native-llama-b13190-${{ hashFiles('native/CMakeLists.txt', 'native/ai_bridge/**') }}
+
+      - name: Check and test (Linux)
+        run: |
+          vmm check
+          vmm test
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' vmm.toml | head -n1)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Building VexMail v$VER"
+
+      - name: Build Linux x86_64 release
+        run: |
+          set -euo pipefail
+          vmm build --release --target linux
+          mkdir -p dist/linux-x86_64
+          cp target/x86_64-linux-gnu.2.28/release/VexMail dist/linux-x86_64/VexMail
+          cp target/x86_64-linux-gnu.2.28/release/libai_bridge.so dist/linux-x86_64/libai_bridge.so
+          tar -czf "dist/VexMail-${{ steps.ver.outputs.version }}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
+
+      - name: Cross-build Windows x86_64 release
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          VMM_TARGET_OS=windows VMM_TARGET_ARCH=x86_64 bash scripts/build_native.sh
+          vmm build --release --target windows
+          mkdir -p dist/windows-x86_64
+          cp target/x86_64-windows-gnu/release/VexMail.exe dist/windows-x86_64/VexMail.exe
+          cp native/build-windows-x86_64/*ai_bridge*.dll dist/windows-x86_64/ai_bridge.dll
+          (cd dist/windows-x86_64 && zip -9 -r "../VexMail-${{ steps.ver.outputs.version }}-windows-x86_64.zip" .)
+
+      - name: Cross-build macOS aarch64 release (when MACOS_SDK_URL is configured)
+        if: env.MACOS_SDK_URL != ''
+        continue-on-error: true
+        env:
+          MACOS_SDK_URL: ${{ secrets.MACOS_SDK_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/macos-sdk"
+          curl -fsSL "$MACOS_SDK_URL" | tar -xz -C "$RUNNER_TEMP/macos-sdk" --strip-components=1
+          export SDKROOT="$RUNNER_TEMP/macos-sdk"
+          VMM_TARGET_OS=macos VMM_TARGET_ARCH=aarch64 bash scripts/build_native.sh
+          vmm build --release --target macos
+          mkdir -p dist/macos-aarch64
+          cp target/aarch64-macos/release/VexMail dist/macos-aarch64/VexMail
+          cp native/build-macos-aarch64/*ai_bridge*.dylib dist/macos-aarch64/libai_bridge.dylib
+          tar -czf "dist/VexMail-${{ steps.ver.outputs.version }}-macos-aarch64.tar.gz" -C dist/macos-aarch64 .
+
+      - name: Generate signed update manifest (stable.json) & checksums
+        env:
+          VEXMAIL_RELEASE_KEY: ${{ secrets.VEXMAIL_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          python3 scripts/sign_manifest.py \
+            --product "VexMail" \
+            --channel "stable" \
+            --version "$VER" \
+            --repo "${{ github.repository }}" \
+            --tag "$TAG" \
+            --asset "linux:x86_64:tar.gz:dist/VexMail-${VER}-linux-x86_64.tar.gz" \
+            --asset "windows:x86_64:zip:dist/VexMail-${VER}-windows-x86_64.zip" \
+            --asset "macos:aarch64:tar.gz:dist/VexMail-${VER}-macos-aarch64.tar.gz" \
+            --out dist/stable.json
+          (cd dist && sha256sum VexMail-*.tar.gz VexMail-*.zip stable.json 2>/dev/null > sha256sums.txt || sha256sum VexMail-*.tar.gz stable.json > sha256sums.txt)
+          cat dist/sha256sums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          ASSETS=(dist/stable.json dist/sha256sums.txt)
+          for f in dist/VexMail-*.tar.gz dist/VexMail-*.zip; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "VexMail $VER" \
+              --notes "Automated release of VexMail $VER built from commit ${{ github.sha }}." \
+              --latest
+          fi

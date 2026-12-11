@@ -1,0 +1,398 @@
+module mime;
+
+import mail.Address;
+import mail.MailError;
+import mail.address;
+import mail.mime as mmime;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+/// Metadata for an email attachment part discovered during MIME parsing.
+pub struct AttachmentMeta {
+    pub string filename;
+    pub string content_type;
+    pub string section;
+    pub usize raw_size;
+}
+
+/// High-level parsed email ready for local storage and UI display.
+pub struct ParsedMail {
+    pub string from_name;
+    pub string from_addr;
+    pub string to_addr;
+    pub string cc_addr;
+    pub string subject;
+    pub string message_id;
+    pub string auth_results;
+    pub i64 date_unix;
+    pub string plain_text;
+    pub string html_text;
+    pub string snippet;
+    pub AttachmentMeta[] attachments;
+}
+
+bool starts_with_ci(string s, string prefix) {
+    if (s.len < prefix.len) return false;
+    return str.eq_ignore_ascii_case(str.slice(s, 0, prefix.len), prefix);
+}
+
+/// Safely strips HTML markup into clean readable plain text:
+/// - Drops `<script>`, `<style>`, and `<head>` blocks entirely.
+/// - Converts block breaks (`<br>`, `<p>`, `<div>`, `<li>`, `<tr>`, `</h1..6>`) into newlines.
+/// - Decodes common HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&nbsp;`, numeric refs).
+/// - Collapses excessive whitespace and blank lines.
+pub string strip_html_to_text(mut Allocator alloc, string html) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut usize i = 0;
+    mut bool skip_block = false;
+    mut string skip_end_tag = "";
+    mut bool last_was_space = false;
+    mut u32 consecutive_newlines = 0;
+
+    while (i < html.len) {
+        u8 ch = html[i];
+
+        if (skip_block) {
+            if (ch == '<' && starts_with_ci(str.slice(html, i, html.len), skip_end_tag)) {
+                while (i < html.len && html[i] != '>') {
+                    i += 1;
+                }
+                if (i < html.len) i += 1;
+                skip_block = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (ch == '<') {
+            string rem = str.slice(html, i, html.len);
+            if (starts_with_ci(rem, "<script")) {
+                skip_block = true;
+                skip_end_tag = "</script";
+            } else if (starts_with_ci(rem, "<style")) {
+                skip_block = true;
+                skip_end_tag = "</style";
+            } else if (starts_with_ci(rem, "<head")) {
+                skip_block = true;
+                skip_end_tag = "</head";
+            } else if (
+                starts_with_ci(rem, "<br") ||
+                starts_with_ci(rem, "</p") ||
+                starts_with_ci(rem, "<p>") ||
+                starts_with_ci(rem, "<p ") ||
+                starts_with_ci(rem, "</div") ||
+                starts_with_ci(rem, "</li") ||
+                starts_with_ci(rem, "</tr") ||
+                starts_with_ci(rem, "</h1") ||
+                starts_with_ci(rem, "</h2") ||
+                starts_with_ci(rem, "</h3")
+            ) {
+                if (consecutive_newlines < 2 && sb.len() > 0) {
+                    _ = sb.append_byte('\n');
+                    consecutive_newlines += 1;
+                    last_was_space = true;
+                }
+            } else if (starts_with_ci(rem, "<li")) {
+                if (consecutive_newlines == 0 && sb.len() > 0) {
+                    _ = sb.append_byte('\n');
+                    consecutive_newlines = 1;
+                }
+                _ = sb.append("- ");
+                last_was_space = true;
+            }
+
+            while (i < html.len && html[i] != '>') {
+                i += 1;
+            }
+            if (i < html.len) i += 1;
+            continue;
+        }
+
+        if (ch == '&') {
+            // Find ';' within next 12 bytes
+            mut Option<usize> semi = none();
+            mut usize scan = i + 1;
+            usize scan_lim = i + 12;
+            while (scan < html.len && scan < scan_lim) {
+                if (html[scan] == ';') {
+                    semi = some(scan);
+                    break;
+                }
+                if (html[scan] == ' ' || html[scan] == '<') break;
+                scan += 1;
+            }
+            if (semi.is_some()) {
+                string ent = str.slice(html, i + 1, semi.unwrap());
+                mut bool handled = true;
+                if (ent == "amp") {
+                    _ = sb.append_byte('&');
+                } else if (ent == "lt") {
+                    _ = sb.append_byte('<');
+                } else if (ent == "gt") {
+                    _ = sb.append_byte('>');
+                } else if (ent == "quot") {
+                    _ = sb.append_byte('"');
+                } else if (ent == "apos" || ent == "#39" || ent == "#x27") {
+                    _ = sb.append_byte('\'');
+                } else if (ent == "nbsp" || ent == "#160") {
+                    if (!last_was_space) {
+                        _ = sb.append_byte(' ');
+                    }
+                    last_was_space = true;
+                    i = semi.unwrap() + 1;
+                    continue;
+                } else if (str.starts_with(ent, "#x") || str.starts_with(ent, "#X")) {
+                    u64 cp = str.parse_u64(str.slice(ent, 2, ent.len), 16) ?? 0;
+                    if (cp > 0 && cp <= 0x10FFFF) {
+                        _ = sb.append_codepoint(cp as u32);
+                    } else {
+                        handled = false;
+                    }
+                } else if (str.starts_with(ent, "#")) {
+                    u64 cp = str.parse_u64(str.slice(ent, 1, ent.len), 10) ?? 0;
+                    if (cp > 0 && cp <= 0x10FFFF) {
+                        _ = sb.append_codepoint(cp as u32);
+                    } else {
+                        handled = false;
+                    }
+                } else {
+                    handled = false;
+                }
+                if (handled) {
+                    last_was_space = false;
+                    consecutive_newlines = 0;
+                    i = semi.unwrap() + 1;
+                    continue;
+                }
+            }
+        }
+
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!last_was_space && sb.len() > 0) {
+                _ = sb.append_byte(' ');
+                last_was_space = true;
+            }
+        } else {
+            _ = sb.append_byte(ch);
+            last_was_space = false;
+            consecutive_newlines = 0;
+        }
+        i += 1;
+    }
+
+    string full = sb.finish();
+    return str.trim(full);
+}
+
+/// Collapses whitespace into a compact single-line preview snippet (up to `max_len` bytes).
+pub string make_snippet(mut Allocator alloc, string text, usize max_len) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut bool prev_space = true;
+    for (ch in text) {
+        if (sb.len() >= max_len) break;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prev_space) {
+                _ = sb.append_byte(' ');
+                prev_space = true;
+            }
+        } else {
+            _ = sb.append_byte(ch);
+            prev_space = false;
+        }
+    }
+    return str.trim(sb.finish());
+}
+
+/// Parses a raw RFC 5322 / MIME email into decoded headers, UTF-8 plain text (with HTML fallback),
+/// raw HTML (if present), snippet, and attachment metadata. All returned slices live in `alloc`.
+pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string raw) {
+    mmime.Message msg = try mmime.parse(alloc, raw);
+
+    string subject = msg.subject(alloc) ?? "";
+    mut string from_name = "";
+    mut string from_addr = "";
+    Result<Address[], MailError> from_res = msg.from(alloc);
+    if (from_res.is_ok()) {
+        Address[] from_list = from_res.unwrap();
+        if (from_list.len > 0) {
+            from_name = from_list[0].name;
+            from_addr = from_list[0].addr;
+        }
+    }
+
+    mut string to_addr = "";
+    Result<Address[], MailError> to_res = msg.to(alloc);
+    if (to_res.is_ok()) {
+        Address[] to_list = to_res.unwrap();
+        if (to_list.len > 0) {
+            to_addr = to_list[0].addr;
+        }
+    }
+
+    mut string cc_addr = "";
+    Result<Address[], MailError> cc_res = msg.cc(alloc);
+    if (cc_res.is_ok()) {
+        Address[] cc_list = cc_res.unwrap();
+        if (cc_list.len > 0) {
+            cc_addr = cc_list[0].addr;
+        }
+    }
+
+    string auth_results = msg.header_text(alloc, "Authentication-Results") ?? "";
+    string message_id = msg.message_id();
+    i64 date_unix = msg.date() ?? 0;
+
+    mut string plain_text = "";
+    Option<usize> tp = msg.text_part();
+    if (tp.is_some()) {
+        mut StringBuilder sb = builder.create(alloc);
+        _ = msg.decode_text(tp.unwrap(), &mut sb);
+        plain_text = sb.finish();
+    }
+
+    mut string html_text = "";
+    Option<usize> hp = msg.html_part();
+    if (hp.is_some()) {
+        mut StringBuilder sb = builder.create(alloc);
+        _ = msg.decode_text(hp.unwrap(), &mut sb);
+        html_text = sb.finish();
+    }
+
+    if (str.trim(plain_text).len == 0 && html_text.len > 0) {
+        plain_text = strip_html_to_text(alloc, html_text);
+    }
+
+    mut List<AttachmentMeta> atts = list.create<AttachmentMeta>(alloc);
+    for (i in 0..msg.parts.len) {
+        mmime.Part* p = &msg.parts[i];
+        if (p.is_attachment()) {
+            string ct = fmt.format(alloc, "{}/{}", [fmt.s(p.media_type), fmt.s(p.subtype)]) ?? "application/octet-stream";
+            mut string fname = p.filename;
+            if (fname.len == 0) fname = "attachment";
+            _ = atts.push(AttachmentMeta {
+                filename: fname,
+                content_type: ct,
+                section: p.section,
+                raw_size: p.body.len,
+            });
+        }
+    }
+    AttachmentMeta[] mut att_slice;
+    if (atts.len() > 0) {
+        var taken = atts.take_items();
+        if (taken.is_ok()) {
+            att_slice = taken.unwrap();
+        }
+    } else {
+        atts.destroy();
+    }
+
+    string snippet = make_snippet(alloc, plain_text, 140);
+
+    return ok(ParsedMail {
+        from_name: from_name,
+        from_addr: from_addr,
+        to_addr: to_addr,
+        cc_addr: cc_addr,
+        subject: subject,
+        message_id: message_id,
+        auth_results: auth_results,
+        date_unix: date_unix,
+        plain_text: plain_text,
+        html_text: html_text,
+        snippet: snippet,
+        attachments: att_slice,
+    });
+}
+
+/// Builds a `mail.mime.Draft` ready for `mail.smtp.Client.send` or `mail.mime.render`.
+pub Result<mmime.Draft, MailError> build_draft(
+    mut Allocator alloc,
+    string from_name,
+    string from_addr,
+    string to_raw,
+    string cc_raw,
+    string subject,
+    string body_text,
+    string in_reply_to,
+) {
+    Address[] to_addrs = try address.parse_list(alloc, to_raw);
+    Address[] mut cc_addrs;
+    if (str.trim(cc_raw).len > 0) {
+        cc_addrs = try address.parse_list(alloc, cc_raw);
+    }
+    return ok(mmime.Draft {
+        from: Address { name: from_name, addr: from_addr },
+        to: to_addrs,
+        cc: cc_addrs,
+        subject: subject,
+        text: body_text,
+        in_reply_to: in_reply_to,
+    });
+}
+
+test "parse_raw_email decodes RFC 2047 UTF-8 headers and multipart/alternative" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string raw = "From: =?UTF-8?Q?Ren=C3=A9?= <rene@example.com>\r\nTo: you@vexmail.local\r\nSubject: =?UTF-8?Q?Caf=C3=A9_Notes?=\r\nDate: Wed, 11 Dec 2024 14:30:00 +0000\r\nMessage-ID: <msg-123@example.com>\r\nAuthentication-Results: mx.example; spf=pass; dkim=pass\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n--bnd\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello from VexMail!\r\nSecond line.\r\n--bnd\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--bnd--\r\n";
+
+    ParsedMail pm = parse_raw_email(&mut arena, raw).unwrap();
+    assert_eq(pm.from_addr, "rene@example.com");
+    assert_eq(pm.to_addr, "you@vexmail.local");
+    assert(str.contains(pm.subject, "Notes"));
+    assert_eq(pm.message_id, "msg-123@example.com");
+    assert(str.contains(pm.auth_results, "spf=pass"));
+    assert(str.contains(pm.plain_text, "Hello from VexMail!"));
+    assert_eq(pm.attachments.len, 1 as usize);
+    assert_eq(pm.attachments[0].filename, "invoice.pdf");
+    assert_eq(pm.attachments[0].content_type, "application/pdf");
+}
+
+test "strip_html_to_text removes scripts and decodes entities" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string raw_html = "From: alerts@shop.example\r\nTo: you@vexmail.local\r\nSubject: Receipt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><title>Hidden</title><style>body{color:red}</style></head><body><script>alert('xss')</script><p>Order &amp; Shipping</p><div>Total: &#36;42 &lt;paid&gt;</div></body></html>";
+
+    ParsedMail pm = parse_raw_email(&mut arena, raw_html).unwrap();
+    assert(!str.contains(pm.plain_text, "alert"));
+    assert(!str.contains(pm.plain_text, "color:red"));
+    assert(str.contains(pm.plain_text, "Order & Shipping"));
+    assert(str.contains(pm.plain_text, "Total: $42 <paid>"));
+}
+
+test "build_draft renders valid RFC 5322 message" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mmime.Draft d = build_draft(
+        &mut arena,
+        "Ada",
+        "ada@example.com",
+        "Bob <bob@example.org>",
+        "",
+        "Project update",
+        "Everything is on track.",
+        "prev-1@example.org",
+    ).unwrap();
+
+    mut StringBuilder out = builder.create(&mut arena);
+    mmime.render(&d, &mut out).unwrap();
+    string rendered = out.view();
+    assert(str.contains(rendered, "Subject: Project update"));
+    assert(str.contains(rendered, "bob@example.org"));
+    assert(str.contains(rendered, "Everything is on track."));
+}

@@ -1,0 +1,535 @@
+module views.onboarding;
+
+import ai.llama_scorer;
+import ai.models;
+import ai.models.ModelDownloader;
+import ai.models.ModelPreset;
+import model;
+import model.Account;
+import std.bytes;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import store.db.MailDb;
+import store.settings;
+import store.settings.SettingsStore;
+import ui;
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.geom.Edges;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.card;
+import uic.icons;
+import uic.icons.LucideIcon;
+import uic.inputs;
+import uic.navigation;
+import uic.tokens.Tone;
+import uic.typography;
+import views.settings_ui;
+import views.theme_mgr;
+
+pub usize STEP_APPEARANCE = 0;
+pub usize STEP_AI = 1;
+pub usize STEP_ACCOUNT = 2;
+
+pub struct OnboardingState {
+    pub bool active;
+    pub usize step;
+    pub usize mode_idx;
+    pub usize preset_idx;
+    pub usize compute_idx;
+    pub string[3] device_names;
+    pub bool devices_probed;
+    pub ModelDownloader downloader;
+    pub bool model_activated;
+    // Optional first email account inputs
+    pub TextField name_input;
+    pub TextField email_input;
+    pub TextField imap_host_input;
+    pub TextField imap_port_input;
+    pub TextField smtp_host_input;
+    pub TextField smtp_port_input;
+    pub TextField user_input;
+    pub TextField pass_input;
+    pub string error_msg;
+    // Flags read by shell
+    pub bool theme_dirty;
+    pub bool finished_now;
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(buf, str.as_bytes(s));
+    return str.from_bytes(buf);
+}
+
+string copy_tf(TextField* f, mut Allocator alloc) {
+    mut u8[256] buf = [];
+    return clone_str(alloc, str.trim(f.copy_text(&mut buf)));
+}
+
+pub OnboardingState create(mut Allocator alloc, SettingsStore* st) {
+    return OnboardingState {
+        active: !st.value.onboarding_done,
+        step: STEP_APPEARANCE,
+        mode_idx: theme_mgr.mode_to_idx(st.value.theme),
+        preset_idx: theme_mgr.preset_to_idx(st.value.theme_preset),
+        compute_idx: compute_idx_from_str(st.value.ai_compute_mode),
+        device_names: ["CPU", "Integrated GPU", "Dedicated GPU"],
+        devices_probed: false,
+        downloader: models.create_downloader(ctx.allocator),
+        model_activated: st.value.ai_model_path.len > 0,
+        name_input: TextField.create(alloc, "ob-name").placeholder("Your Name"),
+        email_input: TextField.create(alloc, "ob-email").placeholder("you@example.com"),
+        imap_host_input: TextField.create(alloc, "ob-imap-host").placeholder("imap.example.com"),
+        imap_port_input: TextField.with_text(alloc, "ob-imap-port", "993").placeholder("993"),
+        smtp_host_input: TextField.create(alloc, "ob-smtp-host").placeholder("smtp.example.com"),
+        smtp_port_input: TextField.with_text(alloc, "ob-smtp-port", "587").placeholder("587"),
+        user_input: TextField.create(alloc, "ob-user").placeholder("Username (optional, defaults to email)"),
+        pass_input: TextField.create(alloc, "ob-pass").placeholder("App password"),
+        error_msg: "",
+        theme_dirty: false,
+        finished_now: false,
+    };
+}
+
+pub void destroy(mut OnboardingState* self) {
+    self.downloader.destroy();
+    self.name_input.destroy();
+    self.email_input.destroy();
+    self.imap_host_input.destroy();
+    self.imap_port_input.destroy();
+    self.smtp_host_input.destroy();
+    self.smtp_port_input.destroy();
+    self.user_input.destroy();
+    self.pass_input.destroy();
+}
+
+usize compute_idx_from_str(string s) {
+    if (str.eq_ignore_ascii_case(s, "efficiency")) return 1;
+    if (str.eq_ignore_ascii_case(s, "performance")) return 2;
+    return 0;
+}
+
+string idx_to_compute_str(usize idx) {
+    if (idx == 1) return "efficiency";
+    if (idx == 2) return "performance";
+    return "cpu";
+}
+
+mut Element* wiz_btn(
+    string id_name,
+    LucideIcon icon,
+    string label,
+    Color bg,
+    Color hover_bg,
+    Color bdr,
+    Color fg,
+    mut Cx* c,
+) {
+    mut Element* el = ui.row()
+        .element_id(ElementId.from_str(id_name))
+        .height(32.0)
+        .padding_xy(12.0, 0.0)
+        .gap(6.0)
+        .align_center()
+        .background(bg)
+        .hover(Visual.new().with_background(hover_bg))
+        .border(1.0, bdr)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .children([
+            icons.lucide_styled(icon, 14.0, fg, 2.0).shrink(0.0),
+            ui.label(label).text_size(12.5).text_color(fg).selectable(false).shrink(0.0),
+        ]);
+    c.apply_interaction(el);
+    return el;
+}
+
+mut Element* step_pill(string num, string title, bool current, bool done, Theme* t) {
+    mut Color dot_bg = t.panel;
+    mut Color dot_fg = t.text_muted;
+    mut Color lbl_fg = t.text_muted;
+    if (current) {
+        dot_bg = t.accent;
+        dot_fg = t.accent_text;
+        lbl_fg = t.text;
+    } else if (done) {
+        dot_bg = t.control;
+        dot_fg = t.success;
+        lbl_fg = t.text;
+    }
+
+    mut Element* badge = ui.row()
+        .size(20.0, 20.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(dot_bg)
+        .border(1.0, t.border)
+        .rounded(10.0);
+    if (done && !current) {
+        _ = badge.child(icons.lucide_styled(LucideIcon.Check, 11.5, dot_fg, 2.4));
+    } else {
+        _ = badge.child(ui.label(num).text_size(11.0).text_color(dot_fg).selectable(false));
+    }
+
+    return ui.row().gap(6.0).align_center().shrink(0.0).selectable(false).children([
+        badge,
+        ui.label(title).text_size(12.0).text_color(lbl_fg).selectable(false).shrink(0.0),
+    ]);
+}
+
+void finish_wizard(
+    mut OnboardingState* self,
+    mut SettingsStore* st,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    string config_dir,
+    bool save_account,
+    mut Allocator alloc,
+) {
+    if (save_account) {
+        string email = copy_tf(&self.email_input, alloc);
+        string imap_h = copy_tf(&self.imap_host_input, alloc);
+        if (email.len > 0 || imap_h.len > 0) {
+            mut u8[32] ib = [];
+            mut u8[32] sb = [];
+            u64 ip = str.parse_u64(str.trim(self.imap_port_input.copy_text(&mut ib)), 10) ?? 993;
+            u64 sp = str.parse_u64(str.trim(self.smtp_port_input.copy_text(&mut sb)), 10) ?? 587;
+            if (ip == 0 || ip > 65535 || sp == 0 || sp > 65535) {
+                self.error_msg = "Ports must be between 1 and 65535.";
+                return;
+            }
+            mut Account acct = model.default_account(1);
+            acct.name = copy_tf(&self.name_input, alloc);
+            acct.email = email;
+            acct.imap_host = imap_h;
+            acct.imap_port = ip as u16;
+            acct.smtp_host = copy_tf(&self.smtp_host_input, alloc);
+            acct.smtp_port = sp as u16;
+            acct.username = copy_tf(&self.user_input, alloc);
+            if (acct.username.len == 0) acct.username = acct.email;
+
+            mut u8[256] pb = [];
+            string pw = self.pass_input.copy_text(&mut pb);
+            if (pw.len > 0) {
+                acct.password_enc = settings.encrypt_account_password(config_dir, pw, alloc) ?? "";
+            }
+
+            _ = db.put_account(&acct);
+            _ = accounts.push(acct);
+        }
+    }
+
+    st.value.theme = theme_mgr.idx_to_mode(self.mode_idx);
+    st.value.theme_preset = theme_mgr.idx_to_preset(self.preset_idx);
+    st.value.ai_compute_mode = idx_to_compute_str(self.compute_idx);
+    st.value.onboarding_done = true;
+    _ = st.save(alloc);
+
+    self.active = false;
+    self.finished_now = true;
+    self.error_msg = "";
+}
+
+/// Renders the 3-step first-time setup wizard modal card.
+pub mut Element* render(
+    mut OnboardingState* self,
+    mut SettingsStore* st,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    string config_dir,
+    string data_dir,
+    bool system_dark,
+    mut Allocator alloc,
+    Theme* t,
+) {
+    mut Cx* c = cx.current();
+
+    // Auto-activate recommended model once download finishes.
+    u32 dl_st = self.downloader.status();
+    bool dl_active = self.downloader.is_active();
+    if (dl_active) {
+        c.request_redraw();
+    }
+    if (dl_st == models.DL_DONE && !self.model_activated) {
+        ModelPreset[1] presets = models.curated_presets();
+        Result<string, io.IoError> mdir_res = models.models_dir(data_dir, alloc);
+        if (mdir_res.is_ok()) {
+            mut StringBuilder sb = builder.create(alloc);
+            _ = path.join(&mut sb, mdir_res.unwrap(), presets[0].filename);
+            st.value.ai_model_path = sb.finish();
+            st.value.ai_backend = "embedded";
+            _ = st.save(alloc);
+            self.model_activated = true;
+        }
+    }
+
+    // Header
+    mut Element* header = ui.row()
+        .full_width()
+        .gap(12.0)
+        .align_center()
+        .children([
+            ui.row()
+                .size(34.0, 34.0)
+                .shrink(0.0)
+                .align_center()
+                .justify_center()
+                .background(t.accent)
+                .rounded(8.0)
+                .child(icons.lucide_styled(LucideIcon.Mail, 18.0, t.accent_text, 2.0)),
+            ui.column().grow(1.0).min_width(0.0).gap(2.0).children([
+                typography.heading("Welcome to VexMail", 3).selectable(false),
+                typography.muted("Let's get your private mail client ready in under a minute.").text_size(12.0).selectable(false),
+            ]),
+        ]);
+
+    mut Element* steps_bar = ui.row()
+        .full_width()
+        .gap(16.0)
+        .align_center()
+        .children([
+            step_pill("1", "Appearance", self.step == STEP_APPEARANCE, self.step > STEP_APPEARANCE, t),
+            ui.div().height(1.0).grow(1.0).background(t.border),
+            step_pill("2", "Local AI", self.step == STEP_AI, self.step > STEP_AI, t),
+            ui.div().height(1.0).grow(1.0).background(t.border),
+            step_pill("3", "Account", self.step == STEP_ACCOUNT, false, t),
+        ]);
+
+    mut Element* body = ui.column().full_width().gap(14.0);
+    body.style.padding = Edges { top: 4.0, right: 12.0, bottom: 4.0, left: 2.0 };
+
+    if (self.step == STEP_APPEARANCE) {
+        mut bool theme_changed = false;
+        mut Element* picker = settings_ui.render_appearance_picker(
+            "ob-theme",
+            &mut self.mode_idx,
+            &mut self.preset_idx,
+            system_dark,
+            &mut theme_changed,
+            c,
+            t,
+        );
+        if (theme_changed) {
+            st.value.theme = theme_mgr.idx_to_mode(self.mode_idx);
+            st.value.theme_preset = theme_mgr.idx_to_preset(self.preset_idx);
+            self.theme_dirty = true;
+            c.request_redraw();
+        }
+        _ = body.child(typography.muted("Pick a color mode and palette. Changes preview live and can be adjusted in Settings.").text_size(12.0).selectable(false));
+        _ = body.child(picker);
+    } else if (self.step == STEP_AI) {
+        if (!self.devices_probed) {
+            self.devices_probed = true;
+            self.device_names[0] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_CPU, alloc);
+            self.device_names[1] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_EFFICIENCY, alloc);
+            self.device_names[2] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_PERFORMANCE, alloc);
+        }
+
+        // Brief explanation of what the on-device AI model does
+        _ = body.child(
+            ui.column()
+                .full_width()
+                .padding(12.0)
+                .gap(4.0)
+                .background(t.panel)
+                .border(1.0, t.border)
+                .rounded(8.0)
+                .children([
+                    ui.row().gap(7.0).align_center().children([
+                        icons.lucide_styled(LucideIcon.Cpu, 14.5, t.accent, 2.0).shrink(0.0),
+                        ui.label("Private On-Device Smart Screening").text_size(13.0).text_color(t.text).selectable(false),
+                    ]),
+                    ui.div().height(2.0),
+                    ui.label("VexMail runs a small local AI model directly on your machine to score").text_size(12.0).text_color(t.text_muted).selectable(false),
+                    ui.label("incoming mail for spam and importance, sorting messages into Focus, Feed,").text_size(12.0).text_color(t.text_muted).selectable(false),
+                    ui.label("Screener, and Junk. Nothing is ever sent to external AI servers.").text_size(12.0).text_color(t.text_muted).selectable(false),
+                ])
+        );
+
+        string[3] compute_labels = ["CPU Only", "Efficiency (iGPU)", "Performance (dGPU)"];
+        mut Element* comp_seg = navigation.segmented("ob-ai-compute", compute_labels, self.compute_idx);
+        Option<usize> c_sel = comp_seg.selected();
+        if (c_sel.is_some() && c_sel.unwrap() != self.compute_idx) {
+            self.compute_idx = c_sel.unwrap();
+            st.value.ai_compute_mode = idx_to_compute_str(self.compute_idx);
+            c.request_redraw();
+        }
+        string dev_hint = c.fmt("Target device: {}", [fmt.s(self.device_names[self.compute_idx])]);
+        _ = body.child(inputs.field("Compute Mode", dev_hint, comp_seg));
+
+        ModelPreset[1] presets = models.curated_presets();
+        ModelPreset pr = presets[0];
+
+        mut Element* action_el = ui.div();
+        if (self.model_activated || dl_st == models.DL_DONE) {
+            action_el = ui.row().gap(5.0).align_center().shrink(0.0).children([
+                icons.lucide_styled(LucideIcon.Check, 14.0, t.success, 2.2).shrink(0.0),
+                ui.label("Ready").text_size(12.5).text_color(t.success).selectable(false),
+            ]);
+        } else if (dl_active) {
+            mut Element* cancel_btn = wiz_btn("ob-dl-cancel", LucideIcon.X, "Cancel", t.control, t.control_hover, t.border, t.danger, c);
+            if (cancel_btn.clicked()) {
+                self.downloader.cancel();
+            }
+            action_el = cancel_btn;
+        } else {
+            mut Element* dl_btn = wiz_btn("ob-dl-start", LucideIcon.Download, "Download", t.accent, t.accent_hover, t.accent, t.accent_text, c);
+            if (dl_btn.clicked()) {
+                _ = self.downloader.start_download(data_dir, pr.url, pr.sha256_hex);
+                c.request_redraw();
+            }
+            action_el = dl_btn;
+        }
+
+        mut Element* model_card = ui.column()
+            .full_width()
+            .padding(12.0)
+            .gap(10.0)
+            .background(t.panel)
+            .border(1.0, t.border)
+            .rounded(8.0)
+            .children([
+                ui.row().full_width().gap(10.0).align_center().children([
+                    ui.column().grow(1.0).min_width(0.0).gap(2.0).children([
+                        ui.label(pr.label).text_size(13.0).text_color(t.text).truncate().selectable(false),
+                        ui.label(pr.badge).text_size(11.5).text_color(t.text_muted).truncate().selectable(false),
+                    ]),
+                    action_el,
+                ]),
+            ]);
+
+        if (dl_st != models.DL_IDLE) {
+            u64 done = self.downloader.bytes_done();
+            u64 total = self.downloader.total_bytes();
+            mut f32 frac = 0.0;
+            if (total > 0) frac = (done as f32) / (total as f32);
+            else if (dl_st == models.DL_DONE) frac = 1.0;
+
+            mut string dl_msg = c.fmt("Downloading... {} MB", [fmt.u(done / (1024 * 1024))]);
+            if (total > 0) {
+                dl_msg = c.fmt("Downloading {} / {} MB", [fmt.u(done / (1024 * 1024)), fmt.u(total / (1024 * 1024))]);
+            }
+            if (dl_st == models.DL_VERIFYING) dl_msg = "Verifying SHA-256 checksum...";
+            else if (dl_st == models.DL_DONE) dl_msg = "Downloaded & activated";
+            else if (dl_st == models.DL_CANCELLED) dl_msg = "Download cancelled";
+            else if (dl_st == models.DL_FAILED) dl_msg = "Download failed (you can retry or download later in Settings)";
+
+            _ = model_card.child(
+                ui.column().full_width().gap(5.0).children([
+                    ui.label(dl_msg).text_size(11.5).text_color(t.text_muted).selectable(false),
+                    inputs.progress_bar(frac, Tone.Accent),
+                ])
+            );
+        }
+        _ = body.child(model_card);
+    } else {
+        _ = body.child(typography.muted("Connect your first IMAP / SMTP account now, or skip and add accounts later.").text_size(12.0).selectable(false));
+        _ = body.child(
+            ui.row().full_width().gap(10.0).children([
+                ui.div().grow(1.0).min_width(140.0).child(inputs.field("Display Name", "", inputs.text_field(&mut self.name_input).full_width())),
+                ui.div().grow(1.0).min_width(140.0).child(inputs.field("Email Address", "", inputs.text_field(&mut self.email_input).full_width())),
+            ])
+        );
+        _ = body.child(
+            ui.row().full_width().gap(10.0).children([
+                ui.div().grow(1.0).min_width(180.0).child(inputs.field("IMAP Host", "", inputs.text_field(&mut self.imap_host_input).full_width())),
+                ui.div().width(86.0).shrink(0.0).child(inputs.field("Port", "", inputs.text_field(&mut self.imap_port_input).full_width())),
+            ])
+        );
+        _ = body.child(
+            ui.row().full_width().gap(10.0).children([
+                ui.div().grow(1.0).min_width(180.0).child(inputs.field("SMTP Host", "", inputs.text_field(&mut self.smtp_host_input).full_width())),
+                ui.div().width(86.0).shrink(0.0).child(inputs.field("Port", "", inputs.text_field(&mut self.smtp_port_input).full_width())),
+            ])
+        );
+        _ = body.child(
+            ui.row().full_width().gap(10.0).children([
+                ui.div().grow(1.0).min_width(140.0).child(inputs.field("Username", "", inputs.text_field(&mut self.user_input).full_width())),
+                ui.div().grow(1.0).min_width(140.0).child(inputs.field("Password", "", inputs.text_field(&mut self.pass_input).full_width())),
+            ])
+        );
+        if (self.error_msg.len > 0) {
+            _ = body.child(ui.label(self.error_msg).text_size(12.0).text_color(t.danger).selectable(false));
+        }
+    }
+
+    mut Element* scroller = ui.scroll_y("onboarding-scroll")
+        .grow(1.0)
+        .full_width()
+        .child(body);
+
+    // Footer navigation buttons
+    mut Element* footer = ui.row().full_width().gap(8.0).align_center();
+    if (self.step > STEP_APPEARANCE) {
+        mut Element* back_btn = wiz_btn("ob-back", LucideIcon.ChevronLeft, "Back", t.control, t.control_hover, t.border, t.text, c);
+        if (back_btn.clicked()) {
+            self.step -= 1;
+            self.error_msg = "";
+            c.request_redraw();
+        }
+        _ = footer.child(back_btn);
+    }
+    _ = footer.child(ui.spacer());
+
+    if (self.step < STEP_ACCOUNT) {
+        mut string next_lbl = "Continue";
+        if (self.step == STEP_AI && !self.model_activated && !dl_active) {
+            next_lbl = "Skip for now";
+        }
+        mut Element* next_btn = wiz_btn("ob-next", LucideIcon.ChevronRight, next_lbl, t.accent, t.accent_hover, t.accent, t.accent_text, c);
+        if (next_btn.clicked()) {
+            self.step += 1;
+            c.request_redraw();
+        }
+        _ = footer.child(next_btn);
+    } else {
+        mut Element* skip_btn = wiz_btn("ob-skip", LucideIcon.X, "Skip for now", Color.transparent(), t.control_hover, t.border, t.text_muted, c);
+        if (skip_btn.clicked()) {
+            finish_wizard(self, st, db, accounts, config_dir, false, alloc);
+            c.request_redraw();
+        }
+        mut Element* done_btn = wiz_btn("ob-finish", LucideIcon.Check, "Finish Setup", t.accent, t.accent_hover, t.accent, t.accent_text, c);
+        if (done_btn.clicked()) {
+            finish_wizard(self, st, db, accounts, config_dir, true, alloc);
+            c.request_redraw();
+        }
+        _ = footer.child(skip_btn);
+        _ = footer.child(done_btn);
+    }
+
+    return ui.column()
+        .width(640.0)
+        .height(540.0)
+        .padding(24.0)
+        .gap(16.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .rounded(12.0)
+        .children([
+            header,
+            steps_bar,
+            card.separator(),
+            scroller,
+            card.separator(),
+            footer,
+        ]);
+}

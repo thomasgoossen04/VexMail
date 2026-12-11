@@ -1,0 +1,594 @@
+module store.db;
+
+import model.Account;
+import model.AiScore;
+import model.Email;
+import model.EmailBody;
+import model.OutboxItem;
+import model.ScoreState;
+import model.SyncState;
+import model.UserOverride;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.kv;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string as str;
+import web.table;
+
+pub struct MailDb {
+    table.Store store;
+    table.Table<Account> accounts;
+    table.Table<Email> emails;
+    table.Table<EmailBody> bodies;
+    table.Table<AiScore> scores;
+    table.Table<UserOverride> overrides;
+    table.Table<SyncState> sync_state;
+    table.Table<OutboxItem> outbox;
+}
+
+MailDb wrap_store(table.Store st) {
+    return MailDb {
+        store: st,
+        accounts: table.define<Account>("accounts"),
+        emails: table.define<Email>("emails"),
+        bodies: table.define<EmailBody>("bodies"),
+        scores: table.define<AiScore>("scores"),
+        overrides: table.define<UserOverride>("overrides"),
+        sync_state: table.define<SyncState>("sync_state"),
+        outbox: table.define<OutboxItem>("outbox"),
+    };
+}
+
+/// Opens a persistent `MailDb` backed by `web.table` (`std.kv` + `std.pack`) at `path`.
+pub Result<MailDb, kv.KvError> open(mut Allocator alloc, string path) {
+    table.Store st = try table.open(alloc, path);
+    return ok(wrap_store(st));
+}
+
+/// Opens an in-memory `MailDb` (ideal for unit tests).
+pub Result<MailDb, kv.KvError> open_memory(mut Allocator alloc) {
+    table.Store st = try table.open_memory(alloc);
+    return ok(wrap_store(st));
+}
+
+/// Closes the underlying `web.table.Store`.
+pub void close(mut MailDb* self) {
+    self.store.close();
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) {
+        return "";
+    }
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(buf, str.as_bytes(s));
+    return str.from_bytes(buf);
+}
+
+Account clone_account(mut Allocator alloc, Account* a) {
+    return Account {
+        id: a.id,
+        name: clone_str(alloc, a.name),
+        email: clone_str(alloc, a.email),
+        username: clone_str(alloc, a.username),
+        password_enc: clone_str(alloc, a.password_enc),
+        imap_host: clone_str(alloc, a.imap_host),
+        imap_port: a.imap_port,
+        imap_security: clone_str(alloc, a.imap_security),
+        smtp_host: clone_str(alloc, a.smtp_host),
+        smtp_port: a.smtp_port,
+        smtp_security: clone_str(alloc, a.smtp_security),
+    };
+}
+
+Email clone_email(mut Allocator alloc, Email* e) {
+    return Email {
+        id: e.id,
+        account_id: e.account_id,
+        folder: clone_str(alloc, e.folder),
+        uid: e.uid,
+        from_addr: clone_str(alloc, e.from_addr),
+        from_name: clone_str(alloc, e.from_name),
+        to_addr: clone_str(alloc, e.to_addr),
+        subject: clone_str(alloc, e.subject),
+        snippet: clone_str(alloc, e.snippet),
+        date_unix: e.date_unix,
+        unread: e.unread,
+        flagged: e.flagged,
+        has_attachments: e.has_attachments,
+    };
+}
+
+EmailBody clone_body(mut Allocator alloc, EmailBody* b) {
+    return EmailBody {
+        email_id: b.email_id,
+        plain_text: clone_str(alloc, b.plain_text),
+        html_text: clone_str(alloc, b.html_text),
+    };
+}
+
+AiScore clone_score(mut Allocator alloc, AiScore* s) {
+    return AiScore {
+        email_id: s.email_id,
+        spam_pct: s.spam_pct,
+        importance_pct: s.importance_pct,
+        reason: clone_str(alloc, s.reason),
+        state: s.state,
+        scored_at: s.scored_at,
+    };
+}
+
+UserOverride clone_override(mut Allocator alloc, UserOverride* ov) {
+    return UserOverride {
+        email_id: ov.email_id,
+        bucket_name: clone_str(alloc, ov.bucket_name),
+        updated_at: ov.updated_at,
+    };
+}
+
+SyncState clone_sync_state(mut Allocator alloc, SyncState* st) {
+    return SyncState {
+        account_id: st.account_id,
+        folder: clone_str(alloc, st.folder),
+        uid_validity: st.uid_validity,
+        highest_modseq: st.highest_modseq,
+        last_uid: st.last_uid,
+        last_sync_unix: st.last_sync_unix,
+    };
+}
+
+OutboxItem clone_outbox(mut Allocator alloc, OutboxItem* item) {
+    return OutboxItem {
+        id: item.id,
+        account_id: item.account_id,
+        to_addr: clone_str(alloc, item.to_addr),
+        cc_addr: clone_str(alloc, item.cc_addr),
+        subject: clone_str(alloc, item.subject),
+        body_text: clone_str(alloc, item.body_text),
+        created_at: item.created_at,
+        attempts: item.attempts,
+        last_error: clone_str(alloc, item.last_error),
+    };
+}
+
+// --- Accounts ---
+
+pub Status<table.TxError> put_account(mut MailDb* self, Account* acct) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.accounts, acct.id, acct);
+    return tx.commit();
+}
+
+pub Result<Option<Account>, table.TxError> get_account(mut MailDb* self, u64 id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<Account> found = try tx.get_u64(self.accounts, id);
+    if (found.is_none()) {
+        return ok(none<Account>());
+    }
+    Account a = found.unwrap();
+    return ok(some(clone_account(alloc, &a)));
+}
+
+pub Result<List<Account>, table.TxError> list_accounts(mut MailDb* self, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Account[] rows = try tx.list(self.accounts);
+    mut List<Account> out = list.with_capacity<Account>(alloc, rows.len) catch return err(table.TxError.OutOfMemory);
+    errdefer out.destroy();
+    for (i in 0..rows.len) {
+        out.push(clone_account(alloc, &rows[i])) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+pub Status<table.TxError> delete_account(mut MailDb* self, u64 id) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.del_u64(self.accounts, id);
+
+    Email[] email_rows = try tx.list(self.emails);
+    for (i in 0..email_rows.len) {
+        if (email_rows[i].account_id == id) {
+            u64 eid = email_rows[i].id;
+            try tx.del_u64(self.emails, eid);
+            try tx.del_u64(self.bodies, eid);
+            try tx.del_u64(self.scores, eid);
+            try tx.del_u64(self.overrides, eid);
+        }
+    }
+
+    OutboxItem[] ob_rows = try tx.list(self.outbox);
+    for (i in 0..ob_rows.len) {
+        if (ob_rows[i].account_id == id) {
+            try tx.del_u64(self.outbox, ob_rows[i].id);
+        }
+    }
+
+    SyncState[] ss_rows = try tx.list(self.sync_state);
+    for (i in 0..ss_rows.len) {
+        if (ss_rows[i].account_id == id) {
+            mut u8[256] key_buf = [];
+            string key = sync_key(&mut key_buf, id, ss_rows[i].folder);
+            try tx.del(self.sync_state, key);
+        }
+    }
+
+    return tx.commit();
+}
+
+// --- Emails ---
+
+pub Status<table.TxError> put_email(mut MailDb* self, Email* email) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.emails, email.id, email);
+    return tx.commit();
+}
+
+pub Result<Option<Email>, table.TxError> get_email(mut MailDb* self, u64 id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<Email> found = try tx.get_u64(self.emails, id);
+    if (found.is_none()) {
+        return ok(none<Email>());
+    }
+    Email e = found.unwrap();
+    return ok(some(clone_email(alloc, &e)));
+}
+
+pub Result<List<Email>, table.TxError> list_emails(mut MailDb* self, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Email[] rows = try tx.list(self.emails);
+    mut List<Email> out = list.with_capacity<Email>(alloc, rows.len) catch return err(table.TxError.OutOfMemory);
+    errdefer out.destroy();
+    for (i in 0..rows.len) {
+        out.push(clone_email(alloc, &rows[i])) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+pub Status<table.TxError> delete_email(mut MailDb* self, u64 id) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.del_u64(self.emails, id);
+    try tx.del_u64(self.bodies, id);
+    try tx.del_u64(self.scores, id);
+    try tx.del_u64(self.overrides, id);
+    return tx.commit();
+}
+
+// --- Bodies ---
+
+pub Status<table.TxError> put_body(mut MailDb* self, EmailBody* body) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.bodies, body.email_id, body);
+    return tx.commit();
+}
+
+pub Result<Option<EmailBody>, table.TxError> get_body(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<EmailBody> found = try tx.get_u64(self.bodies, email_id);
+    if (found.is_none()) {
+        return ok(none<EmailBody>());
+    }
+    EmailBody b = found.unwrap();
+    return ok(some(clone_body(alloc, &b)));
+}
+
+// --- AI Scores ---
+
+pub Status<table.TxError> put_score(mut MailDb* self, AiScore* score) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.scores, score.email_id, score);
+    return tx.commit();
+}
+
+pub Result<Option<AiScore>, table.TxError> get_score(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<AiScore> found = try tx.get_u64(self.scores, email_id);
+    if (found.is_none()) {
+        return ok(none<AiScore>());
+    }
+    AiScore s = found.unwrap();
+    return ok(some(clone_score(alloc, &s)));
+}
+
+// --- User Overrides ---
+
+pub Status<table.TxError> put_override(mut MailDb* self, UserOverride* ov) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.overrides, ov.email_id, ov);
+    return tx.commit();
+}
+
+pub Result<Option<UserOverride>, table.TxError> get_override(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<UserOverride> found = try tx.get_u64(self.overrides, email_id);
+    if (found.is_none()) {
+        return ok(none<UserOverride>());
+    }
+    UserOverride ov = found.unwrap();
+    return ok(some(clone_override(alloc, &ov)));
+}
+
+pub Status<table.TxError> delete_override(mut MailDb* self, u64 email_id) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.del_u64(self.overrides, email_id);
+    return tx.commit();
+}
+
+// --- Sync State ---
+
+string sync_key(mut u8[] buf, u64 account_id, string folder) {
+    return fmt.bufprint(buf, "{}:{}", [fmt.u(account_id), fmt.s(folder)]);
+}
+
+pub Status<table.TxError> put_sync_state(mut MailDb* self, SyncState* st) {
+    mut u8[256] key_buf = [];
+    string key = sync_key(&mut key_buf, st.account_id, st.folder);
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put(self.sync_state, key, st);
+    return tx.commit();
+}
+
+pub Result<Option<SyncState>, table.TxError> get_sync_state(
+    mut MailDb* self,
+    u64 account_id,
+    string folder,
+    mut Allocator alloc,
+) {
+    mut u8[256] key_buf = [];
+    string key = sync_key(&mut key_buf, account_id, folder);
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<SyncState> found = try tx.get(self.sync_state, key);
+    if (found.is_none()) {
+        return ok(none<SyncState>());
+    }
+    SyncState st = found.unwrap();
+    return ok(some(clone_sync_state(alloc, &st)));
+}
+
+// --- Outbox ---
+
+pub Status<table.TxError> put_outbox(mut MailDb* self, OutboxItem* item) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.outbox, item.id, item);
+    return tx.commit();
+}
+
+pub Result<Option<OutboxItem>, table.TxError> get_outbox(mut MailDb* self, u64 id, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<OutboxItem> found = try tx.get_u64(self.outbox, id);
+    if (found.is_none()) {
+        return ok(none<OutboxItem>());
+    }
+    OutboxItem item = found.unwrap();
+    return ok(some(clone_outbox(alloc, &item)));
+}
+
+pub Result<List<OutboxItem>, table.TxError> list_outbox(mut MailDb* self, mut Allocator alloc) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    OutboxItem[] rows = try tx.list(self.outbox);
+    mut List<OutboxItem> out = list.with_capacity<OutboxItem>(alloc, rows.len) catch return err(table.TxError.OutOfMemory);
+    errdefer out.destroy();
+    for (i in 0..rows.len) {
+        out.push(clone_outbox(alloc, &rows[i])) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+pub Status<table.TxError> delete_outbox(mut MailDb* self, u64 id) {
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.del_u64(self.outbox, id);
+    return tx.commit();
+}
+
+test "web.table MailDb CRUD across all 6 tables" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut MailDb db = open_memory(&mut heap).unwrap();
+    defer db.close();
+
+    // 1. Emails & Bodies
+    Email e = Email {
+        id: 42,
+        account_id: 1,
+        folder: "INBOX",
+        uid: 777,
+        from_addr: "alice@example.com",
+        from_name: "Alice",
+        to_addr: "bob@example.com",
+        subject: "Hello VexMail",
+        snippet: "Testing web.table",
+        date_unix: 1700000000,
+        unread: true,
+        flagged: false,
+        has_attachments: false,
+    };
+    db.put_email(&e).unwrap();
+
+    Email got_e = db.get_email(42, &mut arena).unwrap().unwrap();
+    assert_eq(got_e.subject, "Hello VexMail");
+    assert_eq(got_e.from_addr, "alice@example.com");
+    assert(got_e.unread);
+
+    EmailBody b = EmailBody {
+        email_id: 42,
+        plain_text: "Full message body here.",
+        html_text: "<p>Full message body here.</p>",
+    };
+    db.put_body(&b).unwrap();
+    EmailBody got_b = db.get_body(42, &mut arena).unwrap().unwrap();
+    assert_eq(got_b.plain_text, "Full message body here.");
+
+    // 2. Scores
+    AiScore sc = AiScore {
+        email_id: 42,
+        spam_pct: 8,
+        importance_pct: 85,
+        reason: "Direct personal note",
+        state: ScoreState.Scored,
+        scored_at: 1700000010,
+    };
+    db.put_score(&sc).unwrap();
+    AiScore got_sc = db.get_score(42, &mut arena).unwrap().unwrap();
+    assert_eq(got_sc.spam_pct, 8 as u8);
+    assert_eq(got_sc.importance_pct, 85 as u8);
+    assert_eq(got_sc.reason, "Direct personal note");
+
+    // 3. Overrides
+    UserOverride ov = UserOverride {
+        email_id: 42,
+        bucket_name: "Focus",
+        updated_at: 1700000020,
+    };
+    db.put_override(&ov).unwrap();
+    UserOverride got_ov = db.get_override(42, &mut arena).unwrap().unwrap();
+    assert_eq(got_ov.bucket_name, "Focus");
+
+    db.delete_override(42).unwrap();
+    Option<UserOverride> ov_after = db.get_override(42, &mut arena).unwrap();
+    assert(ov_after.is_none());
+
+    // 4. SyncState
+    SyncState ss = SyncState {
+        account_id: 1,
+        folder: "INBOX",
+        uid_validity: 9001,
+        highest_modseq: 123456,
+        last_uid: 777,
+        last_sync_unix: 1700000030,
+    };
+    db.put_sync_state(&ss).unwrap();
+    SyncState got_ss = db.get_sync_state(1, "INBOX", &mut arena).unwrap().unwrap();
+    assert_eq(got_ss.uid_validity, 9001 as u32);
+    assert_eq(got_ss.highest_modseq, 123456 as u64);
+
+    // 5. Outbox
+    OutboxItem ob = OutboxItem {
+        id: 1,
+        account_id: 1,
+        to_addr: "alice@example.com",
+        cc_addr: "",
+        subject: "Re: Hello VexMail",
+        body_text: "Got it, thanks!",
+        created_at: 1700000040,
+        attempts: 0,
+        last_error: "",
+    };
+    db.put_outbox(&ob).unwrap();
+    mut List<OutboxItem> outbox_rows = db.list_outbox(&mut arena).unwrap();
+    assert_eq(outbox_rows.len(), 1 as usize);
+    assert_eq(outbox_rows.items()[0].subject, "Re: Hello VexMail");
+
+    db.delete_outbox(1).unwrap();
+    Option<OutboxItem> ob_after = db.get_outbox(1, &mut arena).unwrap();
+    assert(ob_after.is_none());
+
+    // 6. Delete email cascades to body/score/override
+    db.delete_email(42).unwrap();
+    Option<Email> e_after = db.get_email(42, &mut arena).unwrap();
+    Option<EmailBody> b_after = db.get_body(42, &mut arena).unwrap();
+    Option<AiScore> sc_after = db.get_score(42, &mut arena).unwrap();
+    assert(e_after.is_none());
+    assert(b_after.is_none());
+    assert(sc_after.is_none());
+
+    // 7. Accounts CRUD
+    Account a1 = Account {
+        id: 1,
+        name: "Personal",
+        email: "me@example.com",
+        username: "me@example.com",
+        password_enc: "v1:abc",
+        imap_host: "imap.example.com",
+        imap_port: 993,
+        imap_security: "tls",
+        smtp_host: "smtp.example.com",
+        smtp_port: 587,
+        smtp_security: "starttls",
+    };
+    Account a2 = Account {
+        id: 2,
+        name: "Work",
+        email: "me@work.org",
+        username: "me@work.org",
+        password_enc: "",
+        imap_host: "imap.work.org",
+        imap_port: 993,
+        imap_security: "tls",
+        smtp_host: "smtp.work.org",
+        smtp_port: 587,
+        smtp_security: "starttls",
+    };
+    db.put_account(&a1).unwrap();
+    db.put_account(&a2).unwrap();
+    Email a1_mail = Email {
+        id: 101,
+        account_id: 1,
+        folder: "INBOX",
+        uid: 1,
+        from_addr: "x@example.com",
+        from_name: "X",
+        to_addr: "me@example.com",
+        subject: "Account 1 mail",
+        snippet: "Should be wiped",
+        date_unix: 1700000100,
+        unread: true,
+        flagged: false,
+        has_attachments: false,
+    };
+    Email a2_mail = Email {
+        id: 201,
+        account_id: 2,
+        folder: "INBOX",
+        uid: 1,
+        from_addr: "y@work.org",
+        from_name: "Y",
+        to_addr: "me@work.org",
+        subject: "Account 2 mail",
+        snippet: "Should remain",
+        date_unix: 1700000200,
+        unread: true,
+        flagged: false,
+        has_attachments: false,
+    };
+    db.put_email(&a1_mail).unwrap();
+    db.put_email(&a2_mail).unwrap();
+
+    mut List<Account> accts = db.list_accounts(&mut arena).unwrap();
+    assert_eq(accts.len(), 2 as usize);
+    Account got_a2 = db.get_account(2, &mut arena).unwrap().unwrap();
+    assert_eq(got_a2.email, "me@work.org");
+    db.delete_account(1).unwrap();
+    Option<Account> a1_after = db.get_account(1, &mut arena).unwrap();
+    assert(a1_after.is_none());
+    Option<Email> a1_mail_after = db.get_email(101, &mut arena).unwrap();
+    assert(a1_mail_after.is_none());
+    Option<Email> a2_mail_after = db.get_email(201, &mut arena).unwrap();
+    assert(a2_mail_after.is_some());
+}

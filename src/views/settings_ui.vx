@@ -1,0 +1,2303 @@
+module views.settings_ui;
+
+import ai.http_scorer.HttpScorer;
+import ai.llama_scorer;
+import ai.llama_scorer.LlamaScorer;
+import ai.models;
+import ai.models.ModelDownloader;
+import ai.models.ModelPreset;
+import ai.scorer;
+import ai.scorer.AiError;
+import ai.scorer.MockScorer;
+import ai.scorer.ScoreInput;
+import ai.scorer.ScoreOutput;
+import mail;
+import model;
+import model.Account;
+import model.ModelInfo;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.string as str;
+import std.thread;
+import std.time;
+import store.db.MailDb;
+import store.settings;
+import store.settings.SettingsStore;
+import sync.imap as sync_imap;
+import sync.outbox as sync_outbox;
+import triage.worker.WorkerConfig;
+import ui;
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.event.ElementId;
+import ui.geom.Edges;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.card;
+import uic.icons;
+import uic.icons.LucideIcon;
+import uic.inputs;
+import uic.navigation;
+import uic.tokens.Tone;
+import uic.typography;
+import views.theme_mgr;
+import views.theme_mgr.ThemePresetInfo;
+
+pub usize TAB_GENERAL = 0;
+pub usize TAB_ACCOUNT = 1;
+pub usize TAB_INBOXES = 2;
+pub usize TAB_AI = 3;
+pub usize TAB_WEB = 4;
+
+pub u32 CONFIRM_NONE = 0;
+pub u32 CONFIRM_DELETE_ACCOUNT = 1;
+pub u32 CONFIRM_DELETE_MODEL = 2;
+
+u32 TEST_IDLE = 0;
+u32 TEST_RUNNING = 1;
+u32 TEST_OK = 2;
+u32 TEST_ERR = 3;
+
+struct TestShared {
+    string backend;
+    string http_url;
+    string http_model;
+    string model_path;
+    string compute_mode;
+    u32 n_ctx;
+    u32 n_threads;
+    int n_gpu_layers;
+    atomic<u32> status;
+    u8[512] out_buf;
+    usize out_len;
+}
+
+pub struct SenderListEditor {
+    pub TextField add_input;
+    pub TextField edit_input;
+    pub List<string> entries;
+    pub bool expanded;
+    pub Option<usize> editing_idx;
+}
+
+SenderListEditor create_sender_list(mut Allocator alloc, string id_prefix, string placeholder, string csv) {
+    mut List<string> items = list.create<string>(alloc);
+    mut str.SplitIter it = str.split(csv, ",");
+    while (true) {
+        Option<string> tok_opt = it.next();
+        if (tok_opt.is_none()) break;
+        string tok = str.trim(tok_opt.unwrap());
+        if (tok.len > 0) {
+            _ = items.push(clone_str(alloc, tok));
+        }
+    }
+    mut u8[64] add_id_buf = [];
+    mut u8[64] edit_id_buf = [];
+    string add_id = fmt.bufprint(&mut add_id_buf, "{}-add", [fmt.s(id_prefix)]);
+    string edit_id = fmt.bufprint(&mut edit_id_buf, "{}-edit", [fmt.s(id_prefix)]);
+    return SenderListEditor {
+        add_input: TextField.create(alloc, add_id).placeholder(placeholder),
+        edit_input: TextField.create(alloc, edit_id).placeholder("Edit sender or @domain"),
+        entries: items,
+        expanded: false,
+        editing_idx: none(),
+    };
+}
+
+void destroy_sender_list(mut SenderListEditor* self) {
+    self.add_input.destroy();
+    self.edit_input.destroy();
+    self.entries.destroy();
+}
+
+string sender_list_to_csv(SenderListEditor* self, mut Allocator alloc) {
+    string[] items = self.entries.items();
+    if (items.len == 0) return "";
+    mut usize total = 0;
+    for (i in 0..items.len) {
+        total += items[i].len;
+        if (i > 0) total += 2;
+    }
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, total).expect("oom");
+    mut usize pos = 0;
+    for (i in 0..items.len) {
+        if (i > 0) {
+            buf[pos] = ',';
+            buf[pos + 1] = ' ';
+            pos += 2;
+        }
+        _ = bytes.copy(buf[pos..(pos + items[i].len)], str.as_bytes(items[i]));
+        pos += items[i].len;
+    }
+    return str.from_bytes(buf);
+}
+
+bool sender_list_add(mut SenderListEditor* self, string raw, mut Allocator alloc) {
+    string trimmed = str.trim(raw);
+    if (trimmed.len == 0) return false;
+    string[] cur = self.entries.items();
+    for (i in 0..cur.len) {
+        if (str.eq_ignore_ascii_case(cur[i], trimmed)) {
+            return false;
+        }
+    }
+    _ = self.entries.push(clone_str(alloc, trimmed));
+    return true;
+}
+
+pub struct AccountSettingsState {
+    pub usize active_tab;
+    pub usize default_inbox_idx;
+    pub usize theme_mode_idx;
+    pub usize theme_preset_idx;
+    pub bool theme_dirty;
+    // Customizable keyboard shortcuts (0..8: search, compose, sidebar, reply, archive, star, trash, next, prev)
+    pub string[9] shortcuts;
+    pub Option<usize> recording_shortcut;
+    // Account fields
+    pub TextField name_input;
+    pub TextField email_input;
+    pub TextField user_input;
+    pub TextField password_input;
+    pub TextField imap_host_input;
+    pub TextField imap_port_input;
+    pub usize imap_sec_idx;
+    pub TextField smtp_host_input;
+    pub TextField smtp_port_input;
+    pub usize smtp_sec_idx;
+    // Smart Buckets & Sender Rules
+    pub TextField b0_name;
+    pub TextField b0_smin;
+    pub TextField b0_smax;
+    pub TextField b0_imin;
+    pub TextField b0_imax;
+    pub TextField b1_name;
+    pub TextField b1_smin;
+    pub TextField b1_smax;
+    pub TextField b1_imin;
+    pub TextField b1_imax;
+    pub TextField b2_name;
+    pub TextField b2_smin;
+    pub TextField b2_smax;
+    pub TextField b2_imin;
+    pub TextField b2_imax;
+    pub TextField b3_name;
+    pub TextField b3_smin;
+    pub TextField b3_smax;
+    pub TextField b3_imin;
+    pub TextField b3_imax;
+    pub SenderListEditor allowlist_editor;
+    pub SenderListEditor blocklist_editor;
+    // Local AI & Models
+    pub usize ai_backend_idx; // 0 = External HTTP, 1 = Embedded llama.cpp, 2 = Mock
+    pub usize ai_compute_idx; // 0 = CPU Only, 1 = Efficiency (iGPU), 2 = Performance (dGPU)
+    pub string[3] ai_device_names;
+    pub bool ai_devices_probed;
+    pub List<ModelInfo> local_models;
+    pub bool local_models_dirty;
+    pub u32 last_dl_status;
+    pub TextField ai_http_url_input;
+    pub TextField ai_http_model_input;
+    pub TextField ai_threads_input;
+    pub TextField ai_gpu_layers_input;
+    pub TextField ai_ctx_size_input;
+    pub TextField gguf_url_input;
+    pub ModelDownloader downloader;
+    pub mut TestShared? test_shared;
+    pub Option<thread.Thread> test_handle;
+    pub string test_score_output;
+    pub bool test_score_is_err;
+    // Web Access
+    pub TextField web_bind_input;
+    pub TextField web_port_input;
+    pub bool web_secure_cookie;
+    // Live feedback
+    pub string feedback;
+    pub bool feedback_is_err;
+    pub bool ai_config_dirty;
+    pub u64 editing_account_id;
+    pub bool accounts_dirty;
+    // Destructive action confirmation
+    pub u32 confirm_kind;
+    pub u64 confirm_account_id;
+    pub string confirm_target_label;
+    pub string confirm_model_path;
+}
+
+usize sec_to_idx(string s) {
+    if (str.eq_ignore_ascii_case(s, "starttls")) return 1;
+    if (str.eq_ignore_ascii_case(s, "plain")) return 2;
+    return 0;
+}
+
+string idx_to_sec(usize idx) {
+    if (idx == 1) return "starttls";
+    if (idx == 2) return "plain";
+    return "tls";
+}
+
+usize default_inbox_to_idx(string s) {
+    if (str.eq_ignore_ascii_case(s, "feed")) return 1;
+    if (str.eq_ignore_ascii_case(s, "screener")) return 2;
+    if (str.eq_ignore_ascii_case(s, "all")) return 3;
+    return 0;
+}
+
+string idx_to_default_inbox(usize idx) {
+    if (idx == 1) return "feed";
+    if (idx == 2) return "screener";
+    if (idx == 3) return "all";
+    return "focus";
+}
+
+usize ai_backend_to_idx(string s) {
+    if (str.eq_ignore_ascii_case(s, "http")) return 0;
+    if (str.eq_ignore_ascii_case(s, "embedded")) return 1;
+    return 2;
+}
+
+string idx_to_ai_backend(usize idx) {
+    if (idx == 0) return "http";
+    if (idx == 1) return "embedded";
+    return "mock";
+}
+
+usize compute_mode_to_idx(string s) {
+    if (str.eq_ignore_ascii_case(s, "efficiency")) return 1;
+    if (str.eq_ignore_ascii_case(s, "performance")) return 2;
+    return 0;
+}
+
+string idx_to_compute_mode(usize idx) {
+    if (idx == 1) return "efficiency";
+    if (idx == 2) return "performance";
+    return "cpu";
+}
+
+string clone_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(buf, str.as_bytes(s));
+    return str.from_bytes(buf);
+}
+
+string copy_field(TextField* f, mut Allocator alloc) {
+    mut u8[512] buf = [];
+    string s = str.trim(f.copy_text(&mut buf));
+    return clone_str(alloc, s);
+}
+
+string u64_str(mut u8[] buf, u64 v) {
+    return fmt.bufprint(buf, "{}", [fmt.u(v)]);
+}
+
+string i64_str(mut u8[] buf, i64 v) {
+    return fmt.bufprint(buf, "{}", [fmt.i(v)]);
+}
+
+u8 parse_pct_field(TextField* f, u8 fallback) {
+    mut u8[32] buf = [];
+    string s = str.trim(f.copy_text(&mut buf));
+    u64 v = str.parse_u64(s, 10) ?? (fallback as u64);
+    if (v > 100) return 100;
+    return v as u8;
+}
+
+/// Creates `AccountSettingsState` pre-populated from `st.value`.
+pub AccountSettingsState create(mut Allocator alloc, SettingsStore* st) {
+    mut u8[16] b_web = [];
+    mut u8[16] b_thr = [];
+    mut u8[16] b_gpu = [];
+    mut u8[16] b_ctx = [];
+    mut u8[16] n0 = []; mut u8[16] n1 = []; mut u8[16] n2 = []; mut u8[16] n3 = [];
+    mut u8[16] n4 = []; mut u8[16] n5 = []; mut u8[16] n6 = []; mut u8[16] n7 = [];
+    mut u8[16] n8 = []; mut u8[16] n9 = []; mut u8[16] n10 = []; mut u8[16] n11 = [];
+    mut u8[16] n12 = []; mut u8[16] n13 = []; mut u8[16] n14 = []; mut u8[16] n15 = [];
+
+    return AccountSettingsState {
+        active_tab: TAB_GENERAL,
+        default_inbox_idx: default_inbox_to_idx(st.value.default_inbox),
+        theme_mode_idx: theme_mgr.mode_to_idx(st.value.theme),
+        theme_preset_idx: theme_mgr.preset_to_idx(st.value.theme_preset),
+        theme_dirty: false,
+        shortcuts: [
+            clone_str(alloc, st.value.key_search),
+            clone_str(alloc, st.value.key_compose),
+            clone_str(alloc, st.value.key_sidebar),
+            clone_str(alloc, st.value.key_reply),
+            clone_str(alloc, st.value.key_archive),
+            clone_str(alloc, st.value.key_star),
+            clone_str(alloc, st.value.key_trash),
+            clone_str(alloc, st.value.key_next_msg),
+            clone_str(alloc, st.value.key_prev_msg),
+        ],
+        recording_shortcut: none(),
+        name_input: TextField.create(alloc, "cfg-name").placeholder("Your Name"),
+        email_input: TextField.create(alloc, "cfg-email").placeholder("you@example.com"),
+        user_input: TextField.create(alloc, "cfg-user").placeholder("IMAP / SMTP username"),
+        password_input: TextField.create(alloc, "cfg-pass").placeholder("App password (leave blank to keep saved)"),
+        imap_host_input: TextField.create(alloc, "cfg-imap-host").placeholder("imap.example.com"),
+        imap_port_input: TextField.with_text(alloc, "cfg-imap-port", "993").placeholder("993"),
+        imap_sec_idx: 0,
+        smtp_host_input: TextField.create(alloc, "cfg-smtp-host").placeholder("smtp.example.com"),
+        smtp_port_input: TextField.with_text(alloc, "cfg-smtp-port", "587").placeholder("587"),
+        smtp_sec_idx: 1,
+
+        b0_name: TextField.with_text(alloc, "cfg-b0-name", st.value.bucket_focus_name),
+        b0_smin: TextField.with_text(alloc, "cfg-b0-smin", u64_str(&mut n0, st.value.bucket_focus_spam_min as u64)),
+        b0_smax: TextField.with_text(alloc, "cfg-b0-smax", u64_str(&mut n1, st.value.bucket_focus_spam_max as u64)),
+        b0_imin: TextField.with_text(alloc, "cfg-b0-imin", u64_str(&mut n2, st.value.bucket_focus_imp_min as u64)),
+        b0_imax: TextField.with_text(alloc, "cfg-b0-imax", u64_str(&mut n3, st.value.bucket_focus_imp_max as u64)),
+
+        b1_name: TextField.with_text(alloc, "cfg-b1-name", st.value.bucket_feed_name),
+        b1_smin: TextField.with_text(alloc, "cfg-b1-smin", u64_str(&mut n4, st.value.bucket_feed_spam_min as u64)),
+        b1_smax: TextField.with_text(alloc, "cfg-b1-smax", u64_str(&mut n5, st.value.bucket_feed_spam_max as u64)),
+        b1_imin: TextField.with_text(alloc, "cfg-b1-imin", u64_str(&mut n6, st.value.bucket_feed_imp_min as u64)),
+        b1_imax: TextField.with_text(alloc, "cfg-b1-imax", u64_str(&mut n7, st.value.bucket_feed_imp_max as u64)),
+
+        b2_name: TextField.with_text(alloc, "cfg-b2-name", st.value.bucket_screener_name),
+        b2_smin: TextField.with_text(alloc, "cfg-b2-smin", u64_str(&mut n8, st.value.bucket_screener_spam_min as u64)),
+        b2_smax: TextField.with_text(alloc, "cfg-b2-smax", u64_str(&mut n9, st.value.bucket_screener_spam_max as u64)),
+        b2_imin: TextField.with_text(alloc, "cfg-b2-imin", u64_str(&mut n10, st.value.bucket_screener_imp_min as u64)),
+        b2_imax: TextField.with_text(alloc, "cfg-b2-imax", u64_str(&mut n11, st.value.bucket_screener_imp_max as u64)),
+
+        b3_name: TextField.with_text(alloc, "cfg-b3-name", st.value.bucket_junk_name),
+        b3_smin: TextField.with_text(alloc, "cfg-b3-smin", u64_str(&mut n12, st.value.bucket_junk_spam_min as u64)),
+        b3_smax: TextField.with_text(alloc, "cfg-b3-smax", u64_str(&mut n13, st.value.bucket_junk_spam_max as u64)),
+        b3_imin: TextField.with_text(alloc, "cfg-b3-imin", u64_str(&mut n14, st.value.bucket_junk_imp_min as u64)),
+        b3_imax: TextField.with_text(alloc, "cfg-b3-imax", u64_str(&mut n15, st.value.bucket_junk_imp_max as u64)),
+
+        allowlist_editor: create_sender_list(alloc, "cfg-allow", "boss@company.com or @vip.org (Enter to add)", st.value.sender_allowlist),
+        blocklist_editor: create_sender_list(alloc, "cfg-block", "spam@bad.biz or bad.biz (Enter to add)", st.value.sender_blocklist),
+
+        ai_backend_idx: ai_backend_to_idx(st.value.ai_backend),
+        ai_compute_idx: compute_mode_to_idx(st.value.ai_compute_mode),
+        ai_device_names: ["CPU", "Integrated GPU", "Dedicated GPU"],
+        ai_devices_probed: false,
+        local_models: list.create<ModelInfo>(alloc),
+        local_models_dirty: true,
+        last_dl_status: models.DL_IDLE,
+        ai_http_url_input: TextField.with_text(alloc, "cfg-ai-url", st.value.ai_http_url).placeholder("http://127.0.0.1:8080"),
+        ai_http_model_input: TextField.with_text(alloc, "cfg-ai-model", st.value.ai_http_model).placeholder("qwen2.5-1.5b"),
+        ai_threads_input: TextField.with_text(alloc, "cfg-ai-threads", u64_str(&mut b_thr, st.value.ai_threads as u64)),
+        ai_gpu_layers_input: TextField.with_text(alloc, "cfg-ai-gpu", i64_str(&mut b_gpu, st.value.ai_gpu_layers as i64)),
+        ai_ctx_size_input: TextField.with_text(alloc, "cfg-ai-ctx", u64_str(&mut b_ctx, st.value.ai_ctx_size as u64)),
+        gguf_url_input: TextField.create(alloc, "cfg-gguf-url").placeholder("https://huggingface.co/.../model.Q4_K_M.gguf"),
+        downloader: models.create_downloader(ctx.allocator),
+        test_shared: null,
+        test_handle: none(),
+        test_score_output: "",
+        test_score_is_err: false,
+
+        web_bind_input: TextField.with_text(alloc, "cfg-web-bind", st.value.web_bind).placeholder("127.0.0.1"),
+        web_port_input: TextField.with_text(alloc, "cfg-web-port", u64_str(&mut b_web, st.value.web_port as u64)).placeholder("7425"),
+        web_secure_cookie: st.value.web_secure_cookie,
+        feedback: "",
+        feedback_is_err: false,
+        ai_config_dirty: false,
+        editing_account_id: 0,
+        accounts_dirty: false,
+        confirm_kind: CONFIRM_NONE,
+        confirm_account_id: 0,
+        confirm_target_label: "",
+        confirm_model_path: "",
+    };
+}
+
+/// Cancels any pending destructive confirmation dialog in Settings.
+pub void cancel_confirm(mut AccountSettingsState* self) {
+    self.confirm_kind = CONFIRM_NONE;
+    self.confirm_account_id = 0;
+    self.confirm_target_label = "";
+    self.confirm_model_path = "";
+}
+
+/// Executes the currently pending destructive action (account removal or model deletion).
+pub void execute_confirmed_delete(
+    mut AccountSettingsState* self,
+    mut SettingsStore* st,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    mut Allocator alloc,
+) {
+    if (self.confirm_kind == CONFIRM_DELETE_ACCOUNT) {
+        u64 rm_id = self.confirm_account_id;
+        _ = db.delete_account(rm_id);
+        mut List<Account> kept = list.create<Account>(alloc);
+        {
+            Account[] items = accounts.items();
+            for (i in 0..items.len) {
+                if (items[i].id != rm_id) {
+                    _ = kept.push(items[i]);
+                }
+            }
+        }
+        accounts.destroy();
+        *accounts = kept;
+        if (self.editing_account_id == rm_id) {
+            self.editing_account_id = 0;
+            sync_selected_account(self, accounts);
+        }
+        self.accounts_dirty = true;
+        self.feedback = "Removed account and wiped local emails";
+        self.feedback_is_err = false;
+    } else if (self.confirm_kind == CONFIRM_DELETE_MODEL) {
+        string path = self.confirm_model_path;
+        if (path.len > 0) {
+            _ = models.delete_model(path);
+            if (st.value.ai_model_path == path) {
+                st.value.ai_model_path = "";
+                _ = st.save(alloc);
+                self.ai_config_dirty = true;
+            }
+            self.local_models_dirty = true;
+            self.feedback = "Deleted local AI model";
+            self.feedback_is_err = false;
+        }
+    }
+    cancel_confirm(self);
+}
+
+/// Renders a clean modal confirmation popup for destructive actions.
+pub mut Element* render_confirm_dialog(
+    string title,
+    string line1,
+    string line2,
+    string confirm_label,
+    Action act_cancel,
+    Action act_confirm,
+    Theme* t,
+) {
+    mut Element* body = ui.column().full_width().gap(6.0).children([
+        ui.label(line1).text_size(13.0).text_color(t.text).selectable(false),
+    ]);
+    if (line2.len > 0) {
+        _ = body.child(ui.label(line2).text_size(12.0).text_color(t.text_muted).selectable(false));
+    }
+
+    return ui.column()
+        .width(420.0)
+        .padding(20.0)
+        .gap(14.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .rounded(12.0)
+        .children([
+            ui.row().full_width().gap(10.0).align_center().children([
+                ui.row()
+                    .size(30.0, 30.0)
+                    .shrink(0.0)
+                    .align_center()
+                    .justify_center()
+                    .background(t.panel)
+                    .border(1.0, t.border)
+                    .rounded(7.0)
+                    .child(icons.lucide_styled(LucideIcon.AlertTriangle, 15.0, t.danger, 2.0)),
+                typography.heading(title, 4).selectable(false),
+            ]),
+            body,
+            card.separator(),
+            ui.row().full_width().gap(8.0).align_center().children([
+                ui.spacer(),
+                settings_btn(LucideIcon.X, "Cancel", t.control, t.control_hover, t.border, t.text, act_cancel),
+                settings_btn(LucideIcon.Trash2, confirm_label, t.danger, t.danger, t.danger, t.accent_text, act_confirm),
+            ]),
+        ]);
+}
+
+/// Loads `acct`'s values into the account editor inputs.
+pub void load_account_fields(mut AccountSettingsState* self, Account* acct) {
+    mut u8[16] b_imap = [];
+    mut u8[16] b_smtp = [];
+    self.editing_account_id = acct.id;
+    self.name_input.set_text(acct.name);
+    self.email_input.set_text(acct.email);
+    self.user_input.set_text(acct.username);
+    self.password_input.set_text("");
+    self.imap_host_input.set_text(acct.imap_host);
+    self.imap_port_input.set_text(u64_str(&mut b_imap, acct.imap_port as u64));
+    self.imap_sec_idx = sec_to_idx(acct.imap_security);
+    self.smtp_host_input.set_text(acct.smtp_host);
+    self.smtp_port_input.set_text(u64_str(&mut b_smtp, acct.smtp_port as u64));
+    self.smtp_sec_idx = sec_to_idx(acct.smtp_security);
+}
+
+/// Ensures `editing_account_id` points to an existing account in `accounts`, loading the first if needed.
+pub void sync_selected_account(mut AccountSettingsState* self, List<Account>* accounts) {
+    Account[] items = accounts.items();
+    if (items.len == 0) {
+        self.editing_account_id = 0;
+        return;
+    }
+    for (i in 0..items.len) {
+        if (items[i].id == self.editing_account_id) {
+            return;
+        }
+    }
+    load_account_fields(self, &items[0]);
+}
+
+/// Returns the account currently selected for editing in Settings, if any.
+pub Option<Account> find_editing_account(AccountSettingsState* self, List<Account>* accounts) {
+    Account[] items = accounts.items();
+    for (i in 0..items.len) {
+        if (items[i].id == self.editing_account_id) {
+            return some(items[i]);
+        }
+    }
+    if (items.len > 0) {
+        return some(items[0]);
+    }
+    return none();
+}
+
+/// Saves the currently edited account fields into `db` and `accounts`.
+pub bool save_editing_account(
+    mut AccountSettingsState* self,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    if (self.editing_account_id == 0) return true;
+
+    mut u8[32] imap_p_buf = [];
+    mut u8[32] smtp_p_buf = [];
+    u64 imap_p = str.parse_u64(str.trim(self.imap_port_input.copy_text(&mut imap_p_buf)), 10) ?? 0;
+    u64 smtp_p = str.parse_u64(str.trim(self.smtp_port_input.copy_text(&mut smtp_p_buf)), 10) ?? 0;
+    if (imap_p == 0 || imap_p > 65535 || smtp_p == 0 || smtp_p > 65535) {
+        self.feedback = "IMAP/SMTP ports must be between 1 and 65535.";
+        self.feedback_is_err = true;
+        return false;
+    }
+
+    mut Option<usize> idx_opt = none();
+    {
+        Account[] items = accounts.items();
+        for (i in 0..items.len) {
+            if (items[i].id == self.editing_account_id) {
+                idx_opt = some(i);
+                break;
+            }
+        }
+    }
+    if (idx_opt.is_none()) return false;
+    usize idx = idx_opt.unwrap();
+
+    mut Account updated = accounts.items()[idx];
+    updated.name = copy_field(&self.name_input, alloc);
+    updated.email = copy_field(&self.email_input, alloc);
+    updated.username = copy_field(&self.user_input, alloc);
+    updated.imap_host = copy_field(&self.imap_host_input, alloc);
+    updated.imap_port = imap_p as u16;
+    updated.imap_security = idx_to_sec(self.imap_sec_idx);
+    updated.smtp_host = copy_field(&self.smtp_host_input, alloc);
+    updated.smtp_port = smtp_p as u16;
+    updated.smtp_security = idx_to_sec(self.smtp_sec_idx);
+
+    mut u8[256] pw_buf = [];
+    string new_pw = self.password_input.copy_text(&mut pw_buf);
+    if (new_pw.len > 0) {
+        string enc = settings.encrypt_account_password(config_dir, new_pw, alloc) catch {
+            self.feedback = "Failed to encrypt password with AEAD.";
+            self.feedback_is_err = true;
+            return false;
+        };
+        updated.password_enc = enc;
+    }
+
+    db.put_account(&updated) catch {
+        self.feedback = "Failed to save account to database.";
+        self.feedback_is_err = true;
+        return false;
+    };
+
+    accounts.items_mut()[idx] = updated;
+    self.accounts_dirty = true;
+    self.feedback = "Saved";
+    self.feedback_is_err = false;
+    return true;
+}
+
+/// Releases buffers and stops any active background download/test owned by `AccountSettingsState`.
+pub void destroy(mut AccountSettingsState* self) {
+    cleanup_test_runner(self);
+    self.downloader.destroy();
+    self.local_models.destroy();
+    self.name_input.destroy();
+    self.email_input.destroy();
+    self.user_input.destroy();
+    self.password_input.destroy();
+    self.imap_host_input.destroy();
+    self.imap_port_input.destroy();
+    self.smtp_host_input.destroy();
+    self.smtp_port_input.destroy();
+    self.b0_name.destroy(); self.b0_smin.destroy(); self.b0_smax.destroy(); self.b0_imin.destroy(); self.b0_imax.destroy();
+    self.b1_name.destroy(); self.b1_smin.destroy(); self.b1_smax.destroy(); self.b1_imin.destroy(); self.b1_imax.destroy();
+    self.b2_name.destroy(); self.b2_smin.destroy(); self.b2_smax.destroy(); self.b2_imin.destroy(); self.b2_imax.destroy();
+    self.b3_name.destroy(); self.b3_smin.destroy(); self.b3_smax.destroy(); self.b3_imin.destroy(); self.b3_imax.destroy();
+    destroy_sender_list(&mut self.allowlist_editor);
+    destroy_sender_list(&mut self.blocklist_editor);
+    self.ai_http_url_input.destroy();
+    self.ai_http_model_input.destroy();
+    self.ai_threads_input.destroy();
+    self.ai_gpu_layers_input.destroy();
+    self.ai_ctx_size_input.destroy();
+    self.gguf_url_input.destroy();
+    self.web_bind_input.destroy();
+    self.web_port_input.destroy();
+}
+
+/// Builds a `WorkerConfig` snapshot from `SettingsStore`.
+pub WorkerConfig build_worker_config(SettingsStore* st) {
+    return WorkerConfig {
+        backend: st.value.ai_backend,
+        http_url: st.value.ai_http_url,
+        http_model: st.value.ai_http_model,
+        model_path: st.value.ai_model_path,
+        ai_threads: st.value.ai_threads,
+        ai_gpu_layers: st.value.ai_gpu_layers,
+        ai_ctx_size: st.value.ai_ctx_size,
+        ai_compute_mode: st.value.ai_compute_mode,
+        allowlist_csv: st.value.sender_allowlist,
+        blocklist_csv: st.value.sender_blocklist,
+    };
+}
+
+/// Applies global settings pages to `st` and saves `settings.toml`.
+pub bool save(
+    mut AccountSettingsState* self,
+    mut SettingsStore* st,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    _ = config_dir;
+    mut u8[32] web_p_buf = [];
+    mut u8[32] thr_buf = [];
+    mut u8[32] gpu_buf = [];
+    mut u8[32] ctx_buf = [];
+
+    u64 web_p = str.parse_u64(str.trim(self.web_port_input.copy_text(&mut web_p_buf)), 10) ?? 0;
+    if (web_p == 0 || web_p > 65535) {
+        self.feedback = "Web port must be between 1 and 65535.";
+        self.feedback_is_err = true;
+        return false;
+    }
+
+    st.value.default_inbox = idx_to_default_inbox(self.default_inbox_idx);
+    st.value.theme = theme_mgr.idx_to_mode(self.theme_mode_idx);
+    st.value.theme_preset = theme_mgr.idx_to_preset(self.theme_preset_idx);
+
+    st.value.bucket_focus_name = copy_field(&self.b0_name, alloc);
+    st.value.bucket_focus_spam_min = parse_pct_field(&self.b0_smin, st.value.bucket_focus_spam_min);
+    st.value.bucket_focus_spam_max = parse_pct_field(&self.b0_smax, st.value.bucket_focus_spam_max);
+    st.value.bucket_focus_imp_min = parse_pct_field(&self.b0_imin, st.value.bucket_focus_imp_min);
+    st.value.bucket_focus_imp_max = parse_pct_field(&self.b0_imax, st.value.bucket_focus_imp_max);
+
+    st.value.bucket_feed_name = copy_field(&self.b1_name, alloc);
+    st.value.bucket_feed_spam_min = parse_pct_field(&self.b1_smin, st.value.bucket_feed_spam_min);
+    st.value.bucket_feed_spam_max = parse_pct_field(&self.b1_smax, st.value.bucket_feed_spam_max);
+    st.value.bucket_feed_imp_min = parse_pct_field(&self.b1_imin, st.value.bucket_feed_imp_min);
+    st.value.bucket_feed_imp_max = parse_pct_field(&self.b1_imax, st.value.bucket_feed_imp_max);
+
+    st.value.bucket_screener_name = copy_field(&self.b2_name, alloc);
+    st.value.bucket_screener_spam_min = parse_pct_field(&self.b2_smin, st.value.bucket_screener_spam_min);
+    st.value.bucket_screener_spam_max = parse_pct_field(&self.b2_smax, st.value.bucket_screener_spam_max);
+    st.value.bucket_screener_imp_min = parse_pct_field(&self.b2_imin, st.value.bucket_screener_imp_min);
+    st.value.bucket_screener_imp_max = parse_pct_field(&self.b2_imax, st.value.bucket_screener_imp_max);
+
+    st.value.bucket_junk_name = copy_field(&self.b3_name, alloc);
+    st.value.bucket_junk_spam_min = parse_pct_field(&self.b3_smin, st.value.bucket_junk_spam_min);
+    st.value.bucket_junk_spam_max = parse_pct_field(&self.b3_smax, st.value.bucket_junk_spam_max);
+    st.value.bucket_junk_imp_min = parse_pct_field(&self.b3_imin, st.value.bucket_junk_imp_min);
+    st.value.bucket_junk_imp_max = parse_pct_field(&self.b3_imax, st.value.bucket_junk_imp_max);
+
+    st.value.sender_allowlist = sender_list_to_csv(&self.allowlist_editor, alloc);
+    st.value.sender_blocklist = sender_list_to_csv(&self.blocklist_editor, alloc);
+
+    st.value.ai_backend = idx_to_ai_backend(self.ai_backend_idx);
+    st.value.ai_compute_mode = idx_to_compute_mode(self.ai_compute_idx);
+    st.value.ai_http_url = copy_field(&self.ai_http_url_input, alloc);
+    st.value.ai_http_model = copy_field(&self.ai_http_model_input, alloc);
+    u64 thr = str.parse_u64(str.trim(self.ai_threads_input.copy_text(&mut thr_buf)), 10) ?? (st.value.ai_threads as u64);
+    i64 gpul = str.parse_i64(str.trim(self.ai_gpu_layers_input.copy_text(&mut gpu_buf)), 10) ?? (st.value.ai_gpu_layers as i64);
+    u64 ctx_sz = str.parse_u64(str.trim(self.ai_ctx_size_input.copy_text(&mut ctx_buf)), 10) ?? (st.value.ai_ctx_size as u64);
+    if (thr >= 1 && thr <= 256) st.value.ai_threads = thr as u32;
+    if (gpul >= -1 && gpul <= 256) st.value.ai_gpu_layers = gpul as int;
+    if (ctx_sz >= 512 && ctx_sz <= 32768) st.value.ai_ctx_size = ctx_sz as u32;
+
+    st.value.web_bind = copy_field(&self.web_bind_input, alloc);
+    st.value.web_port = web_p as u16;
+    st.value.web_secure_cookie = self.web_secure_cookie;
+
+    st.value.key_search = self.shortcuts[0];
+    st.value.key_compose = self.shortcuts[1];
+    st.value.key_sidebar = self.shortcuts[2];
+    st.value.key_reply = self.shortcuts[3];
+    st.value.key_archive = self.shortcuts[4];
+    st.value.key_star = self.shortcuts[5];
+    st.value.key_trash = self.shortcuts[6];
+    st.value.key_next_msg = self.shortcuts[7];
+    st.value.key_prev_msg = self.shortcuts[8];
+
+    st.save(alloc) catch {
+        self.feedback = "Failed to save settings.toml.";
+        self.feedback_is_err = true;
+        return false;
+    };
+
+    self.ai_config_dirty = true;
+    self.feedback = "Saved";
+    self.feedback_is_err = false;
+    return true;
+}
+
+void write_test_out(mut TestShared* sh, string msg, bool is_err) {
+    mut usize n = msg.len;
+    if (n > 511) n = 511;
+    if (n > 0) {
+        _ = bytes.copy(sh.out_buf[0..n], str.as_bytes(msg)[0..n]);
+    }
+    sh.out_len = n;
+    if (is_err) {
+        sh.status.store(TEST_ERR, MemoryOrder.release);
+    } else {
+        sh.status.store(TEST_OK, MemoryOrder.release);
+    }
+}
+
+void test_screening_worker(mut void* arg) {
+    mut TestShared* sh = arg as mut TestShared*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    ScoreInput sample = ScoreInput {
+        from_addr: "colleague@studio.example",
+        from_name: "Samira",
+        subject: "Re: Q4 launch checklist & 3pm review",
+        auth_results: "spf=pass; dkim=pass",
+        body_excerpt: "Hey! Can you take a quick look at the release notes before our 3pm sync today?",
+    };
+
+    time.Instant t0 = time.now();
+    mut Result<ScoreOutput, AiError> res = err(AiError.NotReady);
+    mut string dev_used = "";
+
+    if (sh.backend == "embedded") {
+        if (sh.model_path.len == 0) {
+            write_test_out(sh, "Download and activate a .gguf model first.", true);
+            return;
+        }
+        mut LlamaScorer ls = llama_scorer.create(
+            sh.n_ctx,
+            sh.n_threads,
+            sh.n_gpu_layers,
+            llama_scorer.compute_mode_from_str(sh.compute_mode),
+        );
+        defer ls.destroy();
+        if (!ls.load_model(sh.model_path, &mut arena)) {
+            string err_s = fmt.format(
+                &mut arena,
+                "Failed to load GGUF: {}",
+                [fmt.s(ls.last_error())],
+            ) ?? "Failed to load GGUF model";
+            write_test_out(sh, err_s, true);
+            return;
+        }
+        dev_used = clone_str(&mut arena, ls.active_device());
+        res = ls.score(&sample, &mut arena);
+    } else if (sh.backend == "http" && sh.http_url.len > 0) {
+        mut HttpScorer hs = HttpScorer {
+            base_url: sh.http_url,
+            model_name: sh.http_model,
+            timeout_secs: 20,
+        };
+        res = hs.score(&sample, &mut arena);
+    } else {
+        mut MockScorer ms = MockScorer { ready: true };
+        res = ms.score(&sample, &mut arena);
+    }
+    u64 elapsed_ms = t0.elapsed().as_ms() as u64;
+
+    if (res.is_ok()) {
+        ScoreOutput out = res.unwrap();
+        if (dev_used.len > 0) {
+            string msg = fmt.format(
+                &mut arena,
+                "{}% spam · {}% important ({} ms, {}) — {}",
+                [
+                    fmt.u(out.spam_pct as u64),
+                    fmt.u(out.importance_pct as u64),
+                    fmt.u(elapsed_ms),
+                    fmt.s(dev_used),
+                    fmt.s(out.reason),
+                ],
+            ) ?? "Test screening OK";
+            write_test_out(sh, msg, false);
+        } else {
+            string msg = fmt.format(
+                &mut arena,
+                "{}% spam · {}% important ({} ms) — {}",
+                [
+                    fmt.u(out.spam_pct as u64),
+                    fmt.u(out.importance_pct as u64),
+                    fmt.u(elapsed_ms),
+                    fmt.s(out.reason),
+                ],
+            ) ?? "Test screening OK";
+            write_test_out(sh, msg, false);
+        }
+    } else {
+        string msg = fmt.format(
+            &mut arena,
+            "Screening failed ({}, {} ms)",
+            [fmt.s(scorer.error_name(res.unwrap_err())), fmt.u(elapsed_ms)],
+        ) ?? "Screening failed";
+        write_test_out(sh, msg, true);
+    }
+}
+
+void free_heap_str(mut Allocator alloc, string s) {
+    if (s.len > 0) {
+        mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+    }
+}
+
+void cleanup_test_runner(mut AccountSettingsState* self) {
+    if (self.test_handle.is_some()) {
+        mut thread.Thread th = self.test_handle.take().unwrap();
+        th.join();
+    }
+    if (mut TestShared* sh = self.test_shared) {
+        free_heap_str(ctx.allocator, sh.backend);
+        free_heap_str(ctx.allocator, sh.http_url);
+        free_heap_str(ctx.allocator, sh.http_model);
+        free_heap_str(ctx.allocator, sh.model_path);
+        free_heap_str(ctx.allocator, sh.compute_mode);
+        mem.destroy(ctx.allocator, sh);
+        self.test_shared = null;
+    }
+}
+
+bool is_test_running(AccountSettingsState* self) {
+    if (TestShared* sh = self.test_shared) {
+        return sh.status.load(MemoryOrder.acquire) == TEST_RUNNING;
+    }
+    return false;
+}
+
+bool poll_test_screening(mut AccountSettingsState* self, mut Allocator alloc) {
+    if (TestShared* sh = self.test_shared) {
+        u32 st = sh.status.load(MemoryOrder.acquire);
+        if (st == TEST_RUNNING) {
+            return true;
+        }
+        if (st == TEST_OK || st == TEST_ERR) {
+            self.test_score_output = clone_str(alloc, str.from_bytes(sh.out_buf[0..sh.out_len]));
+            self.test_score_is_err = st == TEST_ERR;
+            cleanup_test_runner(self);
+        }
+    }
+    return false;
+}
+
+/// Launches a non-blocking background "Test Screening" against the active AI backend.
+pub void run_test_screening(mut AccountSettingsState* self, SettingsStore* st, mut Allocator alloc) {
+    _ = alloc;
+    if (is_test_running(self)) return;
+    cleanup_test_runner(self);
+
+    mut TestShared* sh = mem.create<TestShared>(ctx.allocator) catch return;
+    sh.backend = clone_str(ctx.allocator, st.value.ai_backend);
+    sh.http_url = clone_str(ctx.allocator, st.value.ai_http_url);
+    sh.http_model = clone_str(ctx.allocator, st.value.ai_http_model);
+    sh.model_path = clone_str(ctx.allocator, st.value.ai_model_path);
+    sh.compute_mode = clone_str(ctx.allocator, st.value.ai_compute_mode);
+    sh.n_ctx = st.value.ai_ctx_size;
+    sh.n_threads = st.value.ai_threads;
+    sh.n_gpu_layers = st.value.ai_gpu_layers;
+    sh.out_len = 0;
+    sh.status.store(TEST_RUNNING, MemoryOrder.release);
+
+    thread.Thread th = thread.spawn(ctx.allocator, test_screening_worker, sh as mut void*) catch {
+        free_heap_str(ctx.allocator, sh.backend);
+        free_heap_str(ctx.allocator, sh.http_url);
+        free_heap_str(ctx.allocator, sh.http_model);
+        free_heap_str(ctx.allocator, sh.model_path);
+        free_heap_str(ctx.allocator, sh.compute_mode);
+        mem.destroy(ctx.allocator, sh);
+        self.test_score_output = "Failed to start screening thread";
+        self.test_score_is_err = true;
+        return;
+    };
+
+    self.test_shared = sh;
+    self.test_handle = some(th);
+    self.test_score_output = "Running test screening...";
+    self.test_score_is_err = false;
+}
+
+/// Builds an `ImapConfig` from `acct` + decrypted/env password, or `none` if IMAP host is not configured.
+pub Option<sync_imap.ImapConfig> build_imap_config(
+    Account* acct,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    if (acct.imap_host.len == 0) return none();
+    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
+    mut string user = acct.username;
+    if (user.len == 0) user = acct.email;
+    return some(sync_imap.ImapConfig {
+        endpoint: mail.Endpoint {
+            host: acct.imap_host,
+            port: acct.imap_port,
+            security: settings.parse_security(acct.imap_security),
+            timeout: time.from_secs(20),
+        },
+        auth: mail.Auth.Password { user: user, password: pw },
+        account_id: acct.id,
+    });
+}
+
+/// Builds an `SmtpConfig` from `acct` + decrypted/env password, or `none` if SMTP host is not configured.
+pub Option<sync_outbox.SmtpConfig> build_smtp_config(
+    Account* acct,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    if (acct.smtp_host.len == 0) return none();
+    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
+    mut string user = acct.username;
+    if (user.len == 0) user = acct.email;
+    return some(sync_outbox.SmtpConfig {
+        endpoint: mail.Endpoint {
+            host: acct.smtp_host,
+            port: acct.smtp_port,
+            security: settings.parse_security(acct.smtp_security),
+            timeout: time.from_secs(20),
+        },
+        auth: mail.Auth.Password { user: user, password: pw },
+        from_name: acct.name,
+        from_addr: acct.email,
+        ehlo_domain: "vexmail.local",
+    });
+}
+
+mut Element* settings_btn(
+    LucideIcon icon,
+    string label,
+    Color bg,
+    Color hover_bg,
+    Color bdr,
+    Color fg,
+    Action act,
+) {
+    mut Element* el = ui.row()
+        .height(30.0)
+        .padding_xy(10.0, 0.0)
+        .gap(6.0)
+        .align_center()
+        .background(bg)
+        .hover(Visual.new().with_background(hover_bg))
+        .border(1.0, bdr)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .on_click_action(act)
+        .child(icons.lucide_styled(icon, 14.0, fg, 2.0).shrink(0.0));
+
+    if (label.len > 0) {
+        _ = el.child(ui.label(label).text_size(12.5).text_color(fg).selectable(false).shrink(0.0));
+    }
+    return el;
+}
+
+mut Element* inline_click_btn(
+    string id_name,
+    LucideIcon icon,
+    string label,
+    Color bg,
+    Color hover_bg,
+    Color bdr,
+    Color fg,
+) {
+    mut Cx* c = cx.current();
+    mut Element* el = ui.row()
+        .element_id(ElementId.from_str(id_name))
+        .height(28.0)
+        .padding_xy(9.0, 0.0)
+        .gap(5.0)
+        .align_center()
+        .background(bg)
+        .hover(Visual.new().with_background(hover_bg))
+        .border(1.0, bdr)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .child(icons.lucide_styled(icon, 13.0, fg, 2.0).shrink(0.0));
+
+    if (label.len > 0) {
+        _ = el.child(ui.label(label).text_size(12.0).text_color(fg).selectable(false).shrink(0.0));
+    }
+    c.apply_interaction(el);
+    return el;
+}
+
+mut Element* tab_nav_item(
+    string id_name,
+    LucideIcon icon,
+    string label,
+    usize tab_idx,
+    mut usize* active_tab,
+    Theme* t,
+) {
+    mut Cx* c = cx.current();
+    bool active = *active_tab == tab_idx;
+
+    mut Color bg = Color.transparent();
+    mut Color bdr = Color.transparent();
+    mut Color fg = t.text_muted;
+    if (active) {
+        bg = t.control;
+        bdr = t.border;
+        fg = t.text;
+    }
+
+    mut Element* row = ui.row()
+        .element_id(ElementId.from_str(id_name))
+        .full_width()
+        .height(32.0)
+        .padding_xy(10.0, 0.0)
+        .gap(9.0)
+        .align_center()
+        .background(bg)
+        .border(1.0, bdr)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .children([
+            icons.lucide_styled(icon, 14.5, fg, 2.0).shrink(0.0),
+            ui.label(label).text_size(13.0).text_color(fg).selectable(false).shrink(0.0),
+        ]);
+
+    c.apply_interaction(row);
+    if (row.clicked()) {
+        *active_tab = tab_idx;
+        c.request_redraw();
+    }
+    return row;
+}
+
+/// Renders the reusable Appearance selector (System/Light/Dark + 8 uic.theme preset cards).
+pub mut Element* render_appearance_picker(
+    string id_prefix,
+    mut usize* mode_idx,
+    mut usize* preset_idx,
+    bool system_dark,
+    mut bool* changed,
+    mut Cx* c,
+    Theme* t,
+) {
+    string[3] mode_labels = ["System", "Light", "Dark"];
+    string mode_id = c.fmt("{}-mode", [fmt.s(id_prefix)]);
+    mut Element* mode_seg = navigation.segmented(mode_id, mode_labels, *mode_idx);
+    Option<usize> m_sel = mode_seg.selected();
+    if (m_sel.is_some() && m_sel.unwrap() != *mode_idx) {
+        *mode_idx = m_sel.unwrap();
+        *changed = true;
+    }
+
+    string cur_mode = theme_mgr.idx_to_mode(*mode_idx);
+    ThemePresetInfo[8] presets = theme_mgr.all_presets();
+
+    mut Element* row1 = ui.row().full_width().gap(8.0);
+    mut Element* row2 = ui.row().full_width().gap(8.0);
+    for (i, pr in presets) {
+        bool is_sel = *preset_idx == i;
+        Theme preview = theme_mgr.resolve_theme(cur_mode, pr.id, system_dark);
+
+        mut Color bdr = t.border;
+        mut Color bg = t.panel;
+        if (is_sel) {
+            bdr = t.accent;
+            bg = t.control;
+        }
+
+        string card_id = c.fmt("{}-preset-{}", [fmt.s(id_prefix), fmt.u(i as u64)]);
+        mut Element* swatch = ui.row()
+            .size(22.0, 22.0)
+            .shrink(0.0)
+            .align_center()
+            .justify_center()
+            .background(preview.background)
+            .border(1.0, preview.border_strong)
+            .rounded(5.0)
+            .child(ui.div().size(9.0, 9.0).rounded(5.0).background(preview.accent));
+
+        mut Element* tile = ui.row()
+            .element_id(ElementId.from_str(card_id))
+            .grow(1.0)
+            .min_width(0.0)
+            .height(38.0)
+            .padding_xy(8.0, 0.0)
+            .gap(7.0)
+            .align_center()
+            .background(bg)
+            .hover(Visual.new().with_background(t.control_hover))
+            .border(1.0, bdr)
+            .rounded(7.0)
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .children([
+                swatch,
+                ui.label(pr.label).text_size(12.0).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false),
+            ]);
+        c.apply_interaction(tile);
+        if (tile.clicked() && !is_sel) {
+            *preset_idx = i;
+            *changed = true;
+        }
+        if (i < 4) {
+            _ = row1.child(tile);
+        } else {
+            _ = row2.child(tile);
+        }
+    }
+
+    return ui.column()
+        .full_width()
+        .gap(12.0)
+        .children([
+            inputs.field("Color Mode", "Follow your OS appearance or force Light / Dark.", mode_seg),
+            ui.column().full_width().gap(8.0).children([
+                typography.overline("THEME PALETTE").selectable(false),
+                row1,
+                row2,
+            ]),
+        ]);
+}
+
+string display_key_label(string key, mut Cx* c) {
+    if (key.len == 0) return "—";
+    if (key.len == 1 && key[0] >= 'a' && key[0] <= 'z') {
+        u8 up = key[0] - 32;
+        return c.fmt("{}", [fmt.c(up as u32)]);
+    }
+    return key;
+}
+
+mut Element* render_general_page(mut AccountSettingsState* self, bool system_dark, mut Allocator alloc, mut bool* dirty, mut Cx* c, Theme* t) {
+    string[4] inbox_labels = ["Focus", "Feed", "Screener", "All Mail"];
+    mut Element* inbox_seg = navigation.segmented("cfg-default-inbox", inbox_labels, self.default_inbox_idx);
+    Option<usize> sel = inbox_seg.selected();
+    if (sel.is_some() && sel.unwrap() != self.default_inbox_idx) {
+        self.default_inbox_idx = sel.unwrap();
+        *dirty = true;
+    }
+
+    mut bool theme_changed = false;
+    mut Element* appearance = render_appearance_picker(
+        "cfg-theme",
+        &mut self.theme_mode_idx,
+        &mut self.theme_preset_idx,
+        system_dark,
+        &mut theme_changed,
+        c,
+        t,
+    );
+    if (theme_changed) {
+        self.theme_dirty = true;
+        *dirty = true;
+    }
+
+    // Live key capture when a shortcut slot is recording
+    if (self.recording_shortcut.is_some()) {
+        usize rec_idx = self.recording_shortcut.unwrap();
+        for (i in 0..c.text_input_count()) {
+            u32 cp = c.text_input_at(i);
+            if (cp >= 33 && cp <= 126) {
+                mut u8 ch = cp as u8;
+                if (ch >= 'A' && ch <= 'Z') ch += 32;
+                mut u8[1] b = [ch];
+                self.shortcuts[rec_idx] = clone_str(alloc, str.from_bytes(b));
+                self.recording_shortcut = none();
+                *dirty = true;
+                c.request_redraw();
+                break;
+            }
+        }
+    }
+
+    mut Element* reset_keys_btn = inline_click_btn(
+        "cfg-keys-reset",
+        LucideIcon.RotateCcw,
+        "Reset Defaults",
+        Color.transparent(),
+        t.control_hover,
+        t.border,
+        t.text_muted,
+    );
+    if (reset_keys_btn.clicked()) {
+        self.shortcuts = ["/", "c", "[", "r", "e", "s", "#", "j", "k"];
+        self.recording_shortcut = none();
+        *dirty = true;
+        c.request_redraw();
+    }
+
+    string[9] sc_labels = [
+        "Focus search bar",
+        "Compose new message",
+        "Collapse or expand sidebar",
+        "Reply to message",
+        "Archive message",
+        "Star / unstar message",
+        "Move to Trash / Delete",
+        "Next message",
+        "Previous message",
+    ];
+
+    mut Element* sc_list = ui.column().full_width().gap(4.0);
+    for (i, lbl in sc_labels) {
+        bool is_rec = self.recording_shortcut.is_some() && self.recording_shortcut.unwrap() == i;
+        mut string cap_txt = display_key_label(self.shortcuts[i], c);
+        mut Color cap_bg = t.control;
+        mut Color cap_bdr = t.border;
+        mut Color cap_fg = t.text;
+        if (is_rec) {
+            cap_txt = "Press a key...";
+            cap_bg = t.accent;
+            cap_bdr = t.accent;
+            cap_fg = t.accent_text;
+        }
+
+        string btn_id = c.fmt("cfg-sc-{}", [fmt.u(i as u64)]);
+        mut Element* key_btn = ui.row()
+            .element_id(ElementId.from_str(btn_id))
+            .height(26.0)
+            .min_width(34.0)
+            .padding_xy(10.0, 0.0)
+            .align_center()
+            .justify_center()
+            .background(cap_bg)
+            .hover(Visual.new().with_background(t.control_hover))
+            .border(1.0, cap_bdr)
+            .rounded(5.0)
+            .cursor(CursorIcon.Pointer)
+            .selectable(false)
+            .shrink(0.0)
+            .child(ui.label(cap_txt).text_size(11.5).text_color(cap_fg).selectable(false).shrink(0.0));
+        c.apply_interaction(key_btn);
+        if (key_btn.clicked()) {
+            if (is_rec) {
+                self.recording_shortcut = none();
+            } else {
+                c.blur();
+                self.recording_shortcut = some(i);
+            }
+            c.request_redraw();
+        }
+
+        _ = sc_list.child(
+            ui.row()
+                .full_width()
+                .padding_xy(10.0, 6.0)
+                .gap(10.0)
+                .align_center()
+                .background(t.panel)
+                .border(1.0, t.border)
+                .rounded(6.0)
+                .children([
+                    ui.label(lbl).text_size(12.5).text_color(t.text).grow(1.0).min_width(0.0).selectable(false),
+                    key_btn,
+                ])
+        );
+    }
+
+    return ui.column()
+        .full_width()
+        .gap(16.0)
+        .children([
+            ui.column().gap(3.0).children([
+                typography.heading("General", 3).selectable(false),
+                typography.muted("Appearance, startup behavior, and keyboard shortcuts.").text_size(12.0).selectable(false),
+            ]),
+            card.separator(),
+            appearance,
+            card.separator(),
+            inputs.field(
+                "Default Startup Inbox",
+                "Which smart inbox is selected automatically when VexMail opens.",
+                inbox_seg,
+            ),
+            card.separator(),
+            ui.column().full_width().gap(8.0).children([
+                ui.row().full_width().align_center().children([
+                    typography.overline("KEYBOARD SHORTCUTS").selectable(false),
+                    ui.spacer(),
+                    reset_keys_btn,
+                ]),
+                typography.muted("Click any keycap and press a new key to rebind. Press Esc to cancel.").text_size(11.5).selectable(false),
+                sc_list,
+            ]),
+        ]);
+}
+
+mut Element* render_account_page(
+    mut AccountSettingsState* self,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    mut Allocator alloc,
+    mut bool* acct_dirty,
+    mut Cx* c,
+    Theme* t,
+) {
+    sync_selected_account(self, accounts);
+
+    mut Element* add_btn = inline_click_btn(
+        "cfg-add-account",
+        LucideIcon.Plus,
+        "Add Account",
+        t.accent,
+        t.accent_hover,
+        t.accent,
+        t.accent_text,
+    );
+    if (add_btn.clicked()) {
+        mut u64 next_id = 1;
+        {
+            Account[] cur = accounts.items();
+            for (i in 0..cur.len) {
+                if (cur[i].id >= next_id) next_id = cur[i].id + 1;
+            }
+        }
+        Account fresh = model.default_account(next_id);
+        _ = db.put_account(&fresh);
+        _ = accounts.push(fresh);
+        load_account_fields(self, &fresh);
+        self.accounts_dirty = true;
+        self.feedback = "Added new account";
+        self.feedback_is_err = false;
+        c.request_redraw();
+    }
+
+    mut Element* header = ui.row()
+        .full_width()
+        .gap(12.0)
+        .align_center()
+        .children([
+            ui.column().grow(1.0).min_width(0.0).gap(3.0).children([
+                typography.heading("Accounts", 3).selectable(false),
+                typography.muted("Add and configure multiple IMAP & SMTP email accounts.").text_size(12.0).selectable(false),
+            ]),
+            add_btn,
+        ]);
+
+    mut Element* page = ui.column()
+        .full_width()
+        .gap(14.0)
+        .children([
+            header,
+            card.separator(),
+        ]);
+
+    if (accounts.len() == 0) {
+        _ = page.child(
+            ui.column()
+                .full_width()
+                .padding(24.0)
+                .gap(8.0)
+                .align_center()
+                .background(t.panel)
+                .border(1.0, t.border)
+                .rounded(8.0)
+                .children([
+                    icons.lucide_muted(LucideIcon.Mail, 24.0),
+                    typography.heading("No accounts configured", 4).selectable(false),
+                    typography.muted("Click \"Add Account\" above to connect your first IMAP/SMTP mailbox.").text_size(12.0).selectable(false),
+                ])
+        );
+        return page;
+    }
+
+    // Account list selector
+    mut Option<u64> select_id = none();
+    mut Option<u64> delete_id = none();
+    mut Element* acct_list = ui.column().full_width().gap(5.0);
+    {
+        Account[] items = accounts.items();
+        for (i in 0..items.len) {
+            u64 aid = items[i].id;
+            bool is_sel = aid == self.editing_account_id;
+            mut string primary = items[i].name;
+            if (primary.len == 0) primary = items[i].email;
+            if (primary.len == 0) primary = c.fmt("Account {}", [fmt.u(aid)]);
+            mut string secondary = items[i].email;
+            if (secondary == primary) secondary = items[i].imap_host;
+            if (secondary.len == 0) secondary = "Not configured yet";
+
+            mut Color row_bg = t.panel;
+            mut Color row_bdr = t.border;
+            if (is_sel) {
+                row_bg = t.control;
+                row_bdr = t.accent;
+            }
+
+            string row_id = c.fmt("cfg-acct-row-{}", [fmt.u(aid)]);
+            string del_id = c.fmt("cfg-acct-del-{}", [fmt.u(aid)]);
+
+            mut Element* select_area = ui.row()
+                .element_id(ElementId.from_str(row_id))
+                .grow(1.0)
+                .min_width(0.0)
+                .gap(10.0)
+                .align_center()
+                .cursor(CursorIcon.Pointer)
+                .selectable(false)
+                .children([
+                    icons.lucide_styled(LucideIcon.Mail, 14.5, if_selected_fg(is_sel, t), 2.0).shrink(0.0),
+                    ui.column().grow(1.0).min_width(0.0).gap(1.0).children([
+                        ui.label(primary).text_size(12.5).text_color(t.text).truncate().selectable(false),
+                        ui.label(secondary).text_size(11.0).text_color(t.text_muted).truncate().selectable(false),
+                    ]),
+                ]);
+            c.apply_interaction(select_area);
+            if (select_area.clicked()) {
+                select_id = some(aid);
+            }
+
+            mut Element* del_btn = ui.row()
+                .element_id(ElementId.from_str(del_id))
+                .size(26.0, 26.0)
+                .align_center()
+                .justify_center()
+                .hover(Visual.new().with_background(t.control_hover))
+                .rounded(5.0)
+                .cursor(CursorIcon.Pointer)
+                .selectable(false)
+                .shrink(0.0)
+                .child(icons.lucide_styled(LucideIcon.Trash2, 13.0, t.danger, 2.0));
+            c.apply_interaction(del_btn);
+            if (del_btn.clicked()) {
+                delete_id = some(aid);
+            }
+
+            mut Element* row = ui.row()
+                .full_width()
+                .padding_xy(10.0, 8.0)
+                .gap(8.0)
+                .align_center()
+                .background(row_bg)
+                .hover(Visual.new().with_background(t.control_hover))
+                .border(1.0, row_bdr)
+                .rounded(7.0)
+                .selectable(false)
+                .children([
+                    select_area,
+                    del_btn,
+                ]);
+            _ = acct_list.child(row);
+        }
+    }
+
+    if (delete_id.is_some()) {
+        u64 rm_id = delete_id.unwrap();
+        mut string target_lbl = c.fmt("Account {}", [fmt.u(rm_id)]);
+        {
+            Account[] items = accounts.items();
+            for (i in 0..items.len) {
+                if (items[i].id == rm_id) {
+                    if (items[i].email.len > 0) {
+                        target_lbl = items[i].email;
+                    } else if (items[i].name.len > 0) {
+                        target_lbl = items[i].name;
+                    }
+                    break;
+                }
+            }
+        }
+        self.confirm_kind = CONFIRM_DELETE_ACCOUNT;
+        self.confirm_account_id = rm_id;
+        self.confirm_target_label = clone_str(alloc, target_lbl);
+        c.request_redraw();
+    } else if (select_id.is_some()) {
+        u64 sid = select_id.unwrap();
+        Account[] items = accounts.items();
+        for (i in 0..items.len) {
+            if (items[i].id == sid) {
+                load_account_fields(self, &items[i]);
+                break;
+            }
+        }
+        c.request_redraw();
+    }
+
+    _ = page.child(acct_list);
+    _ = page.child(card.separator());
+
+    string[3] sec_labels = ["TLS", "STARTTLS", "Plain"];
+
+    mut Element* imap_seg = navigation.segmented("cfg-imap-sec", sec_labels, self.imap_sec_idx);
+    Option<usize> imap_sel = imap_seg.selected();
+    if (imap_sel.is_some() && imap_sel.unwrap() != self.imap_sec_idx) {
+        self.imap_sec_idx = imap_sel.unwrap();
+        *acct_dirty = true;
+    }
+
+    mut Element* smtp_seg = navigation.segmented("cfg-smtp-sec", sec_labels, self.smtp_sec_idx);
+    Option<usize> smtp_sel = smtp_seg.selected();
+    if (smtp_sel.is_some() && smtp_sel.unwrap() != self.smtp_sec_idx) {
+        self.smtp_sec_idx = smtp_sel.unwrap();
+        *acct_dirty = true;
+    }
+
+    mut Element* f_name = inputs.text_field(&mut self.name_input).full_width();
+    mut Element* f_email = inputs.text_field(&mut self.email_input).full_width();
+    mut Element* f_imap_h = inputs.text_field(&mut self.imap_host_input).full_width();
+    mut Element* f_imap_p = inputs.text_field(&mut self.imap_port_input).full_width();
+    mut Element* f_smtp_h = inputs.text_field(&mut self.smtp_host_input).full_width();
+    mut Element* f_smtp_p = inputs.text_field(&mut self.smtp_port_input).full_width();
+    mut Element* f_user = inputs.text_field(&mut self.user_input).full_width();
+    mut Element* f_pass = inputs.text_field(&mut self.password_input).full_width();
+
+    if (
+        f_name.changed() || f_email.changed() || f_imap_h.changed() || f_imap_p.changed() ||
+        f_smtp_h.changed() || f_smtp_p.changed() || f_user.changed() || f_pass.changed()
+    ) {
+        *acct_dirty = true;
+    }
+
+    Option<Account> cur_opt = find_editing_account(self, accounts);
+    bool has_saved_pw = cur_opt.is_some() && cur_opt.unwrap().password_enc.len > 0;
+    bool has_env_pw = os.env("VEXMAIL_MAIL_PASSWORD").is_some();
+    mut string pw_hint = "Encrypted with XChaCha20-Poly1305 (or VEXMAIL_MAIL_PASSWORD env var).";
+    if (has_saved_pw) {
+        pw_hint = "Encrypted password saved. Leave blank to keep current password.";
+    } else if (has_env_pw) {
+        pw_hint = "Using VEXMAIL_MAIL_PASSWORD environment variable fallback.";
+    }
+
+    _ = page.child(typography.overline("IDENTITY").selectable(false));
+    _ = page.child(
+        ui.row().full_width().gap(12.0).children([
+            ui.div().grow(1.0).min_width(150.0).child(inputs.field("Display Name", "", f_name)),
+            ui.div().grow(1.0).min_width(150.0).child(inputs.field("Email Address", "", f_email)),
+        ])
+    );
+    _ = page.child(card.separator());
+    _ = page.child(typography.overline("INCOMING MAIL (IMAP)").selectable(false));
+    _ = page.child(
+        ui.row().full_width().gap(12.0).children([
+            ui.div().grow(1.0).min_width(180.0).child(inputs.field("IMAP Host", "", f_imap_h)),
+            ui.div().width(90.0).shrink(0.0).child(inputs.field("Port", "", f_imap_p)),
+        ])
+    );
+    _ = page.child(inputs.field("IMAP Security", "", imap_seg));
+    _ = page.child(card.separator());
+    _ = page.child(typography.overline("OUTGOING MAIL (SMTP)").selectable(false));
+    _ = page.child(
+        ui.row().full_width().gap(12.0).children([
+            ui.div().grow(1.0).min_width(180.0).child(inputs.field("SMTP Host", "", f_smtp_h)),
+            ui.div().width(90.0).shrink(0.0).child(inputs.field("Port", "", f_smtp_p)),
+        ])
+    );
+    _ = page.child(inputs.field("SMTP Security", "", smtp_seg));
+    _ = page.child(card.separator());
+    _ = page.child(typography.overline("CREDENTIALS").selectable(false));
+    _ = page.child(inputs.field("Username", "", f_user));
+    _ = page.child(inputs.field("Password", pw_hint, f_pass));
+    return page;
+}
+
+Color if_selected_fg(bool active, Theme* t) {
+    if (active) return t.accent;
+    return t.text_muted;
+}
+
+mut Element* render_bucket_editor(
+    string priority_lbl,
+    mut TextField* name_f,
+    mut TextField* smin_f,
+    mut TextField* smax_f,
+    mut TextField* imin_f,
+    mut TextField* imax_f,
+    mut bool* dirty,
+    Theme* t,
+) {
+    mut Element* e_name = inputs.text_field(name_f).full_width();
+    mut Element* e_smin = inputs.text_field(smin_f).full_width();
+    mut Element* e_smax = inputs.text_field(smax_f).full_width();
+    mut Element* e_imin = inputs.text_field(imin_f).full_width();
+    mut Element* e_imax = inputs.text_field(imax_f).full_width();
+
+    if (e_name.changed() || e_smin.changed() || e_smax.changed() || e_imin.changed() || e_imax.changed()) {
+        *dirty = true;
+    }
+
+    return ui.column()
+        .full_width()
+        .padding(10.0)
+        .gap(8.0)
+        .background(t.panel)
+        .border(1.0, t.border)
+        .rounded(8.0)
+        .children([
+            ui.row().full_width().gap(8.0).align_center().children([
+                ui.label(priority_lbl).text_size(11.5).text_color(t.text_muted).width(22.0).shrink(0.0).selectable(false),
+                ui.div().width(110.0).shrink(0.0).child(e_name),
+                ui.label("Spam").text_size(11.5).text_color(t.text_muted).shrink(0.0).selectable(false),
+                ui.div().width(48.0).shrink(0.0).child(e_smin),
+                ui.label("-").text_size(11.5).text_color(t.text_muted).shrink(0.0).selectable(false),
+                ui.div().width(48.0).shrink(0.0).child(e_smax),
+                ui.label("Imp").text_size(11.5).text_color(t.text_muted).shrink(0.0).selectable(false),
+                ui.div().width(48.0).shrink(0.0).child(e_imin),
+                ui.label("-").text_size(11.5).text_color(t.text_muted).shrink(0.0).selectable(false),
+                ui.div().width(48.0).shrink(0.0).child(e_imax),
+            ]),
+        ]);
+}
+
+mut Element* render_sender_list_editor(
+    string id_prefix,
+    string title,
+    mut SenderListEditor* ed,
+    mut Allocator alloc,
+    mut bool* dirty,
+    mut Cx* c,
+    Theme* t,
+) {
+    mut Element* add_field = inputs.text_field(&mut ed.add_input).full_width();
+    string add_btn_id = c.fmt("{}-add-btn", [fmt.s(id_prefix)]);
+    mut Element* add_btn = inline_click_btn(add_btn_id, LucideIcon.Plus, "Add", t.control, t.control_hover, t.border, t.text);
+
+    if (add_field.submitted() || add_btn.clicked()) {
+        mut u8[256] buf = [];
+        string val = ed.add_input.copy_text(&mut buf);
+        if (sender_list_add(ed, val, alloc)) {
+            *dirty = true;
+        }
+        ed.add_input.set_text("");
+    }
+
+    usize count = ed.entries.len();
+    mut string summary = "No entries";
+    if (count == 1) {
+        summary = "1 entry";
+    } else if (count > 1) {
+        summary = c.fmt("{} entries", [fmt.u(count as u64)]);
+    }
+
+    mut LucideIcon chev = LucideIcon.ChevronRight;
+    if (ed.expanded) chev = LucideIcon.ChevronDown;
+
+    string toggle_id = c.fmt("{}-toggle", [fmt.s(id_prefix)]);
+    mut Element* header = ui.row()
+        .element_id(ElementId.from_str(toggle_id))
+        .full_width()
+        .height(30.0)
+        .padding_xy(8.0, 0.0)
+        .gap(6.0)
+        .align_center()
+        .background(t.panel)
+        .hover(Visual.new().with_background(t.control_hover))
+        .border(1.0, t.border)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .children([
+            icons.lucide_styled(chev, 13.5, t.text_muted, 2.0).shrink(0.0),
+            ui.label(title).text_size(12.5).text_color(t.text).selectable(false).shrink(0.0),
+            ui.spacer(),
+            ui.label(summary).text_size(11.5).text_color(t.text_muted).selectable(false).shrink(0.0),
+        ]);
+    c.apply_interaction(header);
+    if (header.clicked()) {
+        ed.expanded = !ed.expanded;
+        c.request_redraw();
+    }
+
+    mut Element* box = ui.column()
+        .full_width()
+        .gap(6.0)
+        .children([
+            header,
+            ui.row().full_width().gap(6.0).align_center().children([
+                ui.div().grow(1.0).min_width(0.0).child(add_field),
+                add_btn,
+            ]),
+        ]);
+
+    if (ed.expanded) {
+        if (count == 0) {
+            _ = box.child(
+                ui.div().padding_xy(8.0, 4.0).child(
+                    typography.muted("Type an email or @domain above and press Enter.").text_size(11.5).selectable(false)
+                )
+            );
+        } else {
+            mut Option<usize> to_delete = none();
+            mut Option<usize> to_commit_edit = none();
+            mut bool cancel_edit = false;
+            mut Option<usize> to_start_edit = none();
+
+            mut Element* list_col = ui.column()
+                .full_width()
+                .padding(6.0)
+                .gap(4.0)
+                .background(t.panel)
+                .border(1.0, t.border)
+                .rounded(6.0);
+
+            for (i in 0..count) {
+                bool is_editing = ed.editing_idx.is_some() && ed.editing_idx.unwrap() == i;
+                if (is_editing) {
+                    mut Element* ef = inputs.text_field(&mut ed.edit_input).full_width();
+                    string ok_id = c.fmt("{}-ok-{}", [fmt.s(id_prefix), fmt.u(i as u64)]);
+                    string no_id = c.fmt("{}-no-{}", [fmt.s(id_prefix), fmt.u(i as u64)]);
+                    mut Element* ok_btn = inline_click_btn(ok_id, LucideIcon.Check, "", t.accent, t.accent_hover, t.accent, t.accent_text);
+                    mut Element* no_btn = inline_click_btn(no_id, LucideIcon.X, "", t.control, t.control_hover, t.border, t.text_muted);
+
+                    if (ef.submitted() || ok_btn.clicked()) {
+                        to_commit_edit = some(i);
+                    } else if (no_btn.clicked()) {
+                        cancel_edit = true;
+                    }
+
+                    _ = list_col.child(
+                        ui.row().full_width().gap(6.0).align_center().children([
+                            ui.div().grow(1.0).min_width(0.0).child(ef),
+                            ok_btn,
+                            no_btn,
+                        ])
+                    );
+                } else {
+                    string entry_txt = ed.entries.items()[i];
+                    string edit_id = c.fmt("{}-ed-{}", [fmt.s(id_prefix), fmt.u(i as u64)]);
+                    string del_id = c.fmt("{}-dl-{}", [fmt.s(id_prefix), fmt.u(i as u64)]);
+                    mut Element* edit_btn = inline_click_btn(edit_id, LucideIcon.SquarePen, "", Color.transparent(), t.control_hover, Color.transparent(), t.text_muted);
+                    mut Element* del_btn = inline_click_btn(del_id, LucideIcon.Trash2, "", Color.transparent(), t.control_hover, Color.transparent(), t.danger);
+
+                    if (edit_btn.clicked()) {
+                        to_start_edit = some(i);
+                    } else if (del_btn.clicked()) {
+                        to_delete = some(i);
+                    }
+
+                    _ = list_col.child(
+                        ui.row().full_width().padding_xy(6.0, 2.0).gap(6.0).align_center().children([
+                            ui.label(entry_txt).text_size(12.5).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false),
+                            edit_btn,
+                            del_btn,
+                        ])
+                    );
+                }
+            }
+
+            if (to_start_edit.is_some()) {
+                usize idx = to_start_edit.unwrap();
+                string cur_val = ed.entries.items()[idx];
+                ed.edit_input.set_text(cur_val);
+                ed.editing_idx = some(idx);
+                c.focus(ed.edit_input.id);
+                c.request_redraw();
+            } else if (to_commit_edit.is_some()) {
+                usize idx = to_commit_edit.unwrap();
+                mut u8[256] ebuf = [];
+                string new_val = str.trim(ed.edit_input.copy_text(&mut ebuf));
+                if (new_val.len > 0) {
+                    ed.entries.items_mut()[idx] = clone_str(alloc, new_val);
+                    *dirty = true;
+                }
+                ed.editing_idx = none();
+                c.request_redraw();
+            } else if (cancel_edit) {
+                ed.editing_idx = none();
+                c.request_redraw();
+            } else if (to_delete.is_some()) {
+                usize idx = to_delete.unwrap();
+                _ = ed.entries.remove(idx);
+                if (ed.editing_idx.is_some()) {
+                    ed.editing_idx = none();
+                }
+                *dirty = true;
+                c.request_redraw();
+            }
+
+            _ = box.child(list_col);
+        }
+    }
+
+    return box;
+}
+
+mut Element* render_inboxes_page(
+    mut AccountSettingsState* self,
+    mut Allocator alloc,
+    mut bool* dirty,
+    mut Cx* c,
+    Theme* t,
+) {
+    return ui.column()
+        .full_width()
+        .gap(12.0)
+        .children([
+            ui.column().gap(3.0).children([
+                typography.heading("Smart Inboxes", 3).selectable(false),
+                typography.muted("Rules evaluate top-to-bottom (0–100%). First matching bucket wins.").text_size(12.0).selectable(false),
+            ]),
+            card.separator(),
+            render_bucket_editor("1.", &mut self.b0_name, &mut self.b0_smin, &mut self.b0_smax, &mut self.b0_imin, &mut self.b0_imax, dirty, t),
+            render_bucket_editor("2.", &mut self.b1_name, &mut self.b1_smin, &mut self.b1_smax, &mut self.b1_imin, &mut self.b1_imax, dirty, t),
+            render_bucket_editor("3.", &mut self.b2_name, &mut self.b2_smin, &mut self.b2_smax, &mut self.b2_imin, &mut self.b2_imax, dirty, t),
+            render_bucket_editor("4.", &mut self.b3_name, &mut self.b3_smin, &mut self.b3_smax, &mut self.b3_imin, &mut self.b3_imax, dirty, t),
+            card.separator(),
+            typography.overline("SENDER FAST-PATH RULES").selectable(false),
+            render_sender_list_editor("allow", "VIP Allowlist (always Focus)", &mut self.allowlist_editor, alloc, dirty, c, t),
+            render_sender_list_editor("block", "Blocklist (always Junk)", &mut self.blocklist_editor, alloc, dirty, c, t),
+        ]);
+}
+
+mut Element* render_ai_page(
+    mut AccountSettingsState* self,
+    mut SettingsStore* st,
+    string data_dir,
+    mut Allocator alloc,
+    mut bool* dirty,
+    mut Cx* c,
+    Theme* t,
+) {
+    string[3] eng_labels = ["External HTTP", "Embedded llama.cpp", "Mock"];
+    mut Element* eng_seg = navigation.segmented("cfg-ai-backend", eng_labels, self.ai_backend_idx);
+    Option<usize> esel = eng_seg.selected();
+    if (esel.is_some() && esel.unwrap() != self.ai_backend_idx) {
+        self.ai_backend_idx = esel.unwrap();
+        *dirty = true;
+    }
+
+    mut Element* f_url = inputs.text_field(&mut self.ai_http_url_input).full_width();
+    mut Element* f_mdl = inputs.text_field(&mut self.ai_http_model_input).full_width();
+    mut Element* f_thr = inputs.text_field(&mut self.ai_threads_input).full_width();
+    mut Element* f_gpu = inputs.text_field(&mut self.ai_gpu_layers_input).full_width();
+    mut Element* f_ctx = inputs.text_field(&mut self.ai_ctx_size_input).full_width();
+    mut Element* f_gguf = inputs.text_field(&mut self.gguf_url_input).full_width();
+
+    if (f_url.changed() || f_mdl.changed() || f_thr.changed() || f_gpu.changed() || f_ctx.changed()) {
+        *dirty = true;
+    }
+
+    mut Element* col = ui.column()
+        .full_width()
+        .gap(14.0)
+        .children([
+            ui.column().gap(3.0).children([
+                typography.heading("Local AI & Models", 3).selectable(false),
+                typography.muted("Configure your local screening engine, manage .gguf models, and test scoring.").text_size(12.0).selectable(false),
+            ]),
+            card.separator(),
+            inputs.field("Screening Engine", "", eng_seg),
+        ]);
+
+    if (self.ai_backend_idx == 0) {
+        _ = col.child(
+            ui.row().full_width().gap(12.0).children([
+                ui.div().grow(1.0).min_width(180.0).child(inputs.field("HTTP Endpoint (llama-server / Ollama)", "", f_url)),
+                ui.div().width(160.0).shrink(0.0).child(inputs.field("Model Name", "", f_mdl)),
+            ])
+        );
+    } else if (self.ai_backend_idx == 1) {
+        if (!self.ai_devices_probed) {
+            self.ai_devices_probed = true;
+            self.ai_device_names[0] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_CPU, alloc);
+            self.ai_device_names[1] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_EFFICIENCY, alloc);
+            self.ai_device_names[2] = llama_scorer.describe_device_for_mode(llama_scorer.COMPUTE_PERFORMANCE, alloc);
+        }
+
+        string[3] compute_labels = ["CPU Only", "Efficiency (iGPU)", "Performance (dGPU)"];
+        mut Element* comp_seg = navigation.segmented("cfg-ai-compute", compute_labels, self.ai_compute_idx);
+        Option<usize> comp_sel = comp_seg.selected();
+        if (comp_sel.is_some() && comp_sel.unwrap() != self.ai_compute_idx) {
+            self.ai_compute_idx = comp_sel.unwrap();
+            *dirty = true;
+        }
+
+        string dev_hint = c.fmt("Target device: {}", [fmt.s(self.ai_device_names[self.ai_compute_idx])]);
+        _ = col.child(inputs.field("Compute Mode", dev_hint, comp_seg));
+        _ = col.child(
+            ui.row().full_width().gap(12.0).children([
+                ui.div().grow(1.0).child(inputs.field("CPU Threads", "", f_thr)),
+                ui.div().grow(1.0).child(inputs.field("GPU Layers (0=Auto)", "", f_gpu)),
+                ui.div().grow(1.0).child(inputs.field("Context Size", "", f_ctx)),
+            ])
+        );
+    }
+
+    // 1-click non-blocking Test Screening
+    bool test_busy = poll_test_screening(self, alloc);
+    if (test_busy) {
+        c.request_redraw();
+    }
+    mut string test_lbl = "Test Screening";
+    if (test_busy) test_lbl = "Testing...";
+    mut Element* test_btn = inline_click_btn("cfg-ai-test", LucideIcon.Sparkles, test_lbl, t.control, t.control_hover, t.border, t.text);
+    if (test_btn.clicked() && !test_busy) {
+        run_test_screening(self, st, alloc);
+        c.request_redraw();
+    }
+    mut Element* test_row = ui.row().full_width().gap(10.0).align_center().child(test_btn);
+    if (self.test_score_output.len > 0) {
+        mut Color tc = t.success;
+        if (test_busy) {
+            tc = t.text_muted;
+        } else if (self.test_score_is_err) {
+            tc = t.danger;
+        }
+        _ = test_row.child(ui.label(self.test_score_output).text_size(12.0).text_color(tc).grow(1.0).min_width(0.0).truncate().selectable(true));
+    }
+    _ = col.child(test_row);
+
+    _ = col.child(card.separator());
+
+    // Quick-Add GGUF by URL + live download progress
+    _ = col.child(typography.overline("DOWNLOAD GGUF MODEL BY URL").selectable(false));
+    bool dl_active = self.downloader.is_active();
+    mut Element* dl_btn = inline_click_btn("cfg-dl-url-btn", LucideIcon.Download, "Download", t.accent, t.accent_hover, t.accent, t.accent_text);
+    if (dl_btn.clicked() && !dl_active) {
+        mut u8[512] u_buf = [];
+        string raw_u = str.trim(self.gguf_url_input.copy_text(&mut u_buf));
+        if (self.downloader.start_download(data_dir, raw_u, "")) {
+            self.feedback = "Download started...";
+            self.feedback_is_err = false;
+        } else {
+            self.feedback = "Invalid .gguf URL (must start with https:// and end with .gguf).";
+            self.feedback_is_err = true;
+        }
+    }
+    _ = col.child(
+        ui.row().full_width().gap(8.0).align_center().children([
+            ui.div().grow(1.0).min_width(0.0).child(f_gguf),
+            dl_btn,
+        ])
+    );
+
+    u32 dl_st = self.downloader.status();
+    if (dl_st != self.last_dl_status) {
+        self.last_dl_status = dl_st;
+        if (dl_st == models.DL_DONE) {
+            self.local_models_dirty = true;
+        }
+    }
+    if (dl_active) {
+        c.request_redraw();
+    }
+    if (dl_st != models.DL_IDLE) {
+        u64 done = self.downloader.bytes_done();
+        u64 total = self.downloader.total_bytes();
+        mut f32 frac = 0.0;
+        if (total > 0) {
+            frac = (done as f32) / (total as f32);
+        } else if (dl_st == models.DL_DONE) {
+            frac = 1.0;
+        }
+        mut string dl_msg = c.fmt("Downloading... {} MB", [fmt.u(done / (1024 * 1024))]);
+        if (total > 0) {
+            dl_msg = c.fmt("Downloading {} / {} MB", [fmt.u(done / (1024 * 1024)), fmt.u(total / (1024 * 1024))]);
+        }
+        if (dl_st == models.DL_VERIFYING) dl_msg = "Verifying SHA-256...";
+        else if (dl_st == models.DL_DONE) dl_msg = "Download complete";
+        else if (dl_st == models.DL_CANCELLED) dl_msg = "Download cancelled";
+        else if (dl_st == models.DL_FAILED) dl_msg = "Download failed";
+
+        mut Element* prog_row = ui.row().full_width().gap(8.0).align_center().children([
+            ui.label(dl_msg).text_size(12.0).text_color(t.text_muted).shrink(0.0).selectable(false),
+            ui.div().grow(1.0).child(inputs.progress_bar(frac, Tone.Accent)),
+        ]);
+        if (dl_active) {
+            mut Element* cancel_btn = inline_click_btn("cfg-dl-cancel", LucideIcon.X, "Cancel", t.control, t.control_hover, t.border, t.danger);
+            if (cancel_btn.clicked()) {
+                self.downloader.cancel();
+            }
+            _ = prog_row.child(cancel_btn);
+        }
+        _ = col.child(prog_row);
+    }
+
+    // Recommended preset model
+    _ = col.child(typography.overline("RECOMMENDED MODEL").selectable(false));
+    ModelPreset[1] presets = models.curated_presets();
+    for (i, pr in presets) {
+        string btn_id = c.fmt("cfg-preset-{}", [fmt.u(i as u64)]);
+        mut Element* p_btn = inline_click_btn(btn_id, LucideIcon.Download, "Download", t.control, t.control_hover, t.border, t.text);
+        if (p_btn.clicked() && !dl_active) {
+            _ = self.downloader.start_download(data_dir, pr.url, pr.sha256_hex);
+        }
+        _ = col.child(
+            ui.row()
+                .full_width()
+                .padding_xy(12.0, 9.0)
+                .gap(10.0)
+                .align_center()
+                .background(t.panel)
+                .border(1.0, t.border)
+                .rounded(6.0)
+                .children([
+                    ui.column().grow(1.0).min_width(0.0).gap(2.0).children([
+                        ui.label(pr.label).text_size(12.5).text_color(t.text).truncate().selectable(false),
+                        ui.label(pr.badge).text_size(11.5).text_color(t.text_muted).truncate().selectable(false),
+                    ]),
+                    p_btn,
+                ])
+        );
+    }
+
+    // Installed local models scanner (cached; only rescans on change)
+    _ = col.child(typography.overline("INSTALLED MODELS").selectable(false));
+    if (self.local_models_dirty) {
+        self.local_models_dirty = false;
+        self.local_models.clear();
+        Result<List<ModelInfo>, io.IoError> local_res = models.scan_local_models(data_dir, st.value.ai_model_path, alloc);
+        if (local_res.is_ok()) {
+            mut List<ModelInfo> found = local_res.unwrap();
+            defer found.destroy();
+            ModelInfo[] fitems = found.items();
+            for (i in 0..fitems.len) {
+                _ = self.local_models.push(fitems[i]);
+            }
+        }
+    }
+
+    if (self.local_models.len() == 0) {
+        _ = col.child(typography.muted("No .gguf models installed yet.").text_size(12.0).selectable(false));
+    } else {
+        mut Option<string> activate_path = none();
+        mut Option<string> del_name = none();
+        mut Option<string> del_path = none();
+        {
+            ModelInfo[] items = self.local_models.items();
+            for (i in 0..items.len) {
+                ModelInfo m = items[i];
+                bool is_active = st.value.ai_model_path.len > 0 && st.value.ai_model_path == m.path;
+                string sz_txt = c.fmt("{} MB", [fmt.u(m.size_bytes / (1024 * 1024))]);
+                string act_id = c.fmt("cfg-mdl-act-{}", [fmt.u(i as u64)]);
+                string del_id = c.fmt("cfg-mdl-del-{}", [fmt.u(i as u64)]);
+
+                mut string act_lbl = "Activate";
+                mut Color act_bg = t.control;
+                mut Color act_fg = t.text;
+                if (is_active) {
+                    act_lbl = "Active";
+                    act_bg = t.accent;
+                    act_fg = t.accent_text;
+                }
+                mut Element* act_btn = inline_click_btn(act_id, LucideIcon.Check, act_lbl, act_bg, t.control_hover, t.border, act_fg);
+                if (act_btn.clicked()) {
+                    activate_path = some(clone_str(alloc, m.path));
+                }
+                mut Element* del_btn = inline_click_btn(del_id, LucideIcon.Trash2, "", t.control, t.control_hover, t.border, t.danger);
+                if (del_btn.clicked()) {
+                    del_name = some(clone_str(alloc, m.name));
+                    del_path = some(clone_str(alloc, m.path));
+                }
+
+                _ = col.child(
+                    ui.row()
+                        .full_width()
+                        .padding_xy(12.0, 9.0)
+                        .gap(8.0)
+                        .align_center()
+                        .background(t.panel)
+                        .border(1.0, t.border)
+                        .rounded(6.0)
+                        .children([
+                            ui.column().grow(1.0).min_width(0.0).gap(2.0).children([
+                                ui.label(m.name).text_size(12.5).text_color(t.text).truncate().selectable(false),
+                                ui.label(sz_txt).text_size(11.5).text_color(t.text_muted).selectable(false),
+                            ]),
+                            act_btn,
+                            del_btn,
+                        ])
+                );
+            }
+        }
+        if (activate_path.is_some()) {
+            st.value.ai_model_path = activate_path.unwrap();
+            *dirty = true;
+        }
+        if (del_name.is_some() && del_path.is_some()) {
+            self.confirm_kind = CONFIRM_DELETE_MODEL;
+            self.confirm_target_label = del_name.unwrap();
+            self.confirm_model_path = del_path.unwrap();
+            c.request_redraw();
+        }
+    }
+
+    return col;
+}
+
+mut Element* render_web_page(mut AccountSettingsState* self, SettingsStore* st, mut bool* dirty, Theme* t) {
+    mut string pw_state = "Not configured (visit /setup or run `vexmail auth set-password`)";
+    if (st.value.web_password_hash.len > 0) {
+        pw_state = "Configured (PBKDF2-SHA256 hash stored in settings.toml)";
+    }
+
+    mut Element* f_bind = inputs.text_field(&mut self.web_bind_input).full_width();
+    mut Element* f_port = inputs.text_field(&mut self.web_port_input).full_width();
+    bool prev_secure = self.web_secure_cookie;
+    mut Element* sw_secure = inputs.switch_toggle("Require HTTPS (Secure session cookie flag)", &mut self.web_secure_cookie);
+
+    if (f_bind.changed() || f_port.changed() || self.web_secure_cookie != prev_secure) {
+        *dirty = true;
+    }
+
+    return ui.column()
+        .full_width()
+        .gap(14.0)
+        .children([
+            ui.column().gap(3.0).children([
+                typography.heading("Web Access", 3).selectable(false),
+                typography.muted("Self-hosted SSR webmail server (`vexmail --web`).").text_size(12.0).selectable(false),
+            ]),
+            card.separator(),
+            ui.row().full_width().gap(12.0).children([
+                ui.div().grow(1.0).min_width(180.0).child(inputs.field("Bind Address", "", f_bind)),
+                ui.div().width(90.0).shrink(0.0).child(inputs.field("Port", "", f_port)),
+            ]),
+            sw_secure,
+            card.separator(),
+            ui.column().gap(4.0).children([
+                typography.overline("WEB LOGIN PASSWORD").selectable(false),
+                ui.label(pw_state).text_size(12.5).text_color(t.text_muted).selectable(false),
+            ]),
+        ]);
+}
+
+/// Renders the macOS/Linux-style multi-page Settings modal with automatic saving.
+pub mut Element* render(
+    mut AccountSettingsState* self,
+    mut SettingsStore* st,
+    mut MailDb* db,
+    mut List<Account>* accounts,
+    string config_dir,
+    string data_dir,
+    bool system_dark,
+    mut Allocator alloc,
+    Theme* t,
+    Action act_test,
+    Action act_sync,
+    Action act_close,
+) {
+    mut Cx* c = cx.current();
+    mut bool dirty = false;
+    mut bool acct_dirty = false;
+
+    mut Element* nav_sidebar = ui.column()
+        .width(184.0)
+        .min_width(184.0)
+        .shrink(0.0)
+        .full_height()
+        .padding_xy(4.0, 4.0)
+        .gap(4.0)
+        .children([
+            ui.row().padding_xy(8.0, 6.0).gap(8.0).align_center().children([
+                icons.lucide_styled(LucideIcon.Settings, 15.0, t.text, 2.0).shrink(0.0),
+                typography.heading("Settings", 4).selectable(false),
+            ]),
+            ui.div().height(4.0),
+            tab_nav_item("set-tab-general", LucideIcon.SlidersHorizontal, "General", TAB_GENERAL, &mut self.active_tab, t),
+            tab_nav_item("set-tab-account", LucideIcon.Mail, "Accounts", TAB_ACCOUNT, &mut self.active_tab, t),
+            tab_nav_item("set-tab-inboxes", LucideIcon.Target, "Smart Inboxes", TAB_INBOXES, &mut self.active_tab, t),
+            tab_nav_item("set-tab-ai", LucideIcon.Cpu, "Local AI & Models", TAB_AI, &mut self.active_tab, t),
+            tab_nav_item("set-tab-web", LucideIcon.Globe, "Web Access", TAB_WEB, &mut self.active_tab, t),
+        ]);
+
+    mut Element* page_content = ui.column().full_width().gap(14.0);
+    page_content.style.padding = Edges { top: 4.0, right: 16.0, bottom: 4.0, left: 4.0 };
+
+    if (self.active_tab == TAB_GENERAL) {
+        _ = page_content.child(render_general_page(self, system_dark, alloc, &mut dirty, c, t));
+    } else if (self.active_tab == TAB_ACCOUNT) {
+        _ = page_content.child(render_account_page(self, db, accounts, alloc, &mut acct_dirty, c, t));
+    } else if (self.active_tab == TAB_INBOXES) {
+        _ = page_content.child(render_inboxes_page(self, alloc, &mut dirty, c, t));
+    } else if (self.active_tab == TAB_AI) {
+        _ = page_content.child(render_ai_page(self, st, data_dir, alloc, &mut dirty, c, t));
+    } else {
+        _ = page_content.child(render_web_page(self, st, &mut dirty, t));
+    }
+
+    if (dirty) {
+        _ = save(self, st, config_dir, alloc);
+    }
+    if (acct_dirty) {
+        _ = save_editing_account(self, db, accounts, config_dir, alloc);
+    }
+
+    mut Element* scroller = ui.scroll_y("settings-scroll")
+        .grow(1.0)
+        .full_width()
+        .child(page_content);
+
+    mut string status_txt = "Changes save automatically";
+    mut Color status_col = t.text_muted;
+    if (self.feedback.len > 0) {
+        status_txt = self.feedback;
+        if (self.feedback_is_err) {
+            status_col = t.danger;
+        } else {
+            status_col = t.success;
+        }
+    }
+
+    mut Element* footer = ui.row()
+        .full_width()
+        .gap(8.0)
+        .align_center()
+        .child(ui.label(status_txt).text_size(12.0).text_color(status_col).grow(1.0).min_width(0.0).truncate().selectable(false));
+
+    if (self.active_tab == TAB_ACCOUNT) {
+        _ = footer.child(settings_btn(LucideIcon.RefreshCw, "Test Connection", t.control, t.control_hover, t.border, t.text, act_test));
+        _ = footer.child(settings_btn(LucideIcon.Download, "Sync Now", t.control, t.control_hover, t.border, t.text, act_sync));
+    }
+    _ = footer.child(settings_btn(LucideIcon.X, "Close", Color.transparent(), t.control_hover, t.border, t.text_muted, act_close));
+
+    mut Element* right_pane = ui.column()
+        .grow(1.0)
+        .min_width(0.0)
+        .full_height()
+        .gap(12.0)
+        .children([
+            scroller,
+            card.separator(),
+            footer,
+        ]);
+
+    return ui.row()
+        .width(800.0)
+        .height(620.0)
+        .padding(20.0)
+        .gap(18.0)
+        .background(t.surface)
+        .border(1.0, t.border_strong)
+        .rounded(12.0)
+        .children([
+            nav_sidebar,
+            ui.div().width(1.0).full_height().background(t.border).shrink(0.0),
+            right_pane,
+        ]);
+}

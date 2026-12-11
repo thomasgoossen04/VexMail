@@ -1,0 +1,282 @@
+module model;
+
+import std.pack;
+
+/// Email triage score state for a message.
+pub enum ScoreState {
+    Pending,
+    Scored,
+    Failed,
+}
+
+/// User-configurable smart inbox rule matching spam % and importance % ranges.
+@pack.Pack(version: 1)
+pub struct BucketRule {
+    pub string name;
+    pub u8 spam_min;
+    pub u8 spam_max;
+    pub u8 imp_min;
+    pub u8 imp_max;
+}
+
+/// Mail account configuration persisted in the `accounts` table.
+@pack.Pack(version: 1)
+pub struct Account {
+    pub u64 id;
+    pub string name;
+    pub string email;
+    pub string username;
+    pub string password_enc;
+    pub string imap_host;
+    pub u16 imap_port;
+    pub string imap_security;
+    pub string smtp_host;
+    pub u16 smtp_port;
+    pub string smtp_security;
+}
+
+/// Returns a new `Account` with sensible IMAP/SMTP defaults.
+pub Account default_account(u64 id) {
+    return Account {
+        id: id,
+        name: "",
+        email: "",
+        username: "",
+        password_enc: "",
+        imap_host: "",
+        imap_port: 993,
+        imap_security: "tls",
+        smtp_host: "",
+        smtp_port: 587,
+        smtp_security: "starttls",
+    };
+}
+
+/// Cached email header & metadata stored in the `emails` table.
+@pack.Pack(version: 1)
+pub struct Email {
+    pub u64 id;
+    pub u64 account_id;
+    pub string folder;
+    pub u32 uid;
+    pub string from_addr;
+    pub string from_name;
+    pub string to_addr;
+    pub string subject;
+    pub string snippet;
+    pub i64 date_unix;
+    pub bool unread;
+    pub bool flagged;
+    pub bool has_attachments;
+}
+
+/// Cached email body stored separately in the `bodies` table so list queries stay fast.
+@pack.Pack(version: 1)
+pub struct EmailBody {
+    pub u64 email_id;
+    pub string plain_text;
+    pub string html_text;
+}
+
+/// AI screening score stored in the `scores` table.
+@pack.Pack(version: 1)
+pub struct AiScore {
+    pub u64 email_id;
+    pub u8 spam_pct;
+    pub u8 importance_pct;
+    pub string reason;
+    pub ScoreState state;
+    pub i64 scored_at;
+}
+
+/// Manual user bucket override stored in the `overrides` table.
+@pack.Pack(version: 1)
+pub struct UserOverride {
+    pub u64 email_id;
+    pub string bucket_name;
+    pub i64 updated_at;
+}
+
+/// IMAP folder incremental sync cursor stored in the `sync_state` table.
+@pack.Pack(version: 1)
+pub struct SyncState {
+    pub u64 account_id;
+    pub string folder;
+    pub u32 uid_validity;
+    pub u64 highest_modseq;
+    pub u32 last_uid;
+    pub i64 last_sync_unix;
+}
+
+/// Pending outgoing email stored in the `outbox` table.
+@pack.Pack(version: 1)
+pub struct OutboxItem {
+    pub u64 id;
+    pub u64 account_id;
+    pub string to_addr;
+    pub string cc_addr;
+    pub string subject;
+    pub string body_text;
+    pub i64 created_at;
+    pub u32 attempts;
+    pub string last_error;
+}
+
+/// Local GGUF model metadata for the AI model manager.
+pub struct ModelInfo {
+    pub string name;
+    pub string path;
+    pub u64 size_bytes;
+    pub bool active;
+}
+
+/// Flat application settings persisted via `app.settings` (`settings.toml`).
+pub struct AppSettings {
+    pub string theme;
+    pub string theme_preset;
+    pub bool onboarding_done;
+    pub string default_inbox;
+    pub u16 web_port;
+    pub string web_bind;
+    pub bool web_secure_cookie;
+    pub string web_password_hash;
+    pub string web_session_secret;
+    pub string ai_backend;
+    pub string ai_model_path;
+    pub string ai_http_url;
+    pub string ai_http_model;
+    pub u32 ai_threads;
+    pub int ai_gpu_layers;
+    pub u32 ai_ctx_size;
+    pub string ai_compute_mode;
+    pub string bucket_focus_name;
+    pub u8 bucket_focus_spam_min;
+    pub u8 bucket_focus_spam_max;
+    pub u8 bucket_focus_imp_min;
+    pub u8 bucket_focus_imp_max;
+    pub string bucket_feed_name;
+    pub u8 bucket_feed_spam_min;
+    pub u8 bucket_feed_spam_max;
+    pub u8 bucket_feed_imp_min;
+    pub u8 bucket_feed_imp_max;
+    pub string bucket_screener_name;
+    pub u8 bucket_screener_spam_min;
+    pub u8 bucket_screener_spam_max;
+    pub u8 bucket_screener_imp_min;
+    pub u8 bucket_screener_imp_max;
+    pub string bucket_junk_name;
+    pub u8 bucket_junk_spam_min;
+    pub u8 bucket_junk_spam_max;
+    pub u8 bucket_junk_imp_min;
+    pub u8 bucket_junk_imp_max;
+    pub string sender_allowlist;
+    pub string sender_blocklist;
+    pub string key_search;
+    pub string key_compose;
+    pub string key_sidebar;
+    pub string key_reply;
+    pub string key_archive;
+    pub string key_star;
+    pub string key_trash;
+    pub string key_next_msg;
+    pub string key_prev_msg;
+}
+
+/// Returns the default `AppSettings` values.
+pub AppSettings default_settings() {
+    return AppSettings {
+        theme: "system",
+        theme_preset: "geist",
+        onboarding_done: false,
+        default_inbox: "focus",
+        web_port: 7425,
+        web_bind: "127.0.0.1",
+        web_secure_cookie: false,
+        web_password_hash: "",
+        web_session_secret: "",
+        ai_backend: "embedded",
+        ai_model_path: "",
+        ai_http_url: "http://127.0.0.1:8080",
+        ai_http_model: "default",
+        ai_threads: 4,
+        ai_gpu_layers: 0,
+        ai_ctx_size: 2048,
+        ai_compute_mode: "cpu",
+        bucket_focus_name: "Focus",
+        bucket_focus_spam_min: 0,
+        bucket_focus_spam_max: 15,
+        bucket_focus_imp_min: 60,
+        bucket_focus_imp_max: 100,
+        bucket_feed_name: "Feed",
+        bucket_feed_spam_min: 0,
+        bucket_feed_spam_max: 25,
+        bucket_feed_imp_min: 0,
+        bucket_feed_imp_max: 59,
+        bucket_screener_name: "Screener",
+        bucket_screener_spam_min: 16,
+        bucket_screener_spam_max: 70,
+        bucket_screener_imp_min: 0,
+        bucket_screener_imp_max: 100,
+        bucket_junk_name: "Junk",
+        bucket_junk_spam_min: 71,
+        bucket_junk_spam_max: 100,
+        bucket_junk_imp_min: 0,
+        bucket_junk_imp_max: 100,
+        sender_allowlist: "",
+        sender_blocklist: "",
+        key_search: "/",
+        key_compose: "c",
+        key_sidebar: "[",
+        key_reply: "r",
+        key_archive: "e",
+        key_star: "s",
+        key_trash: "#",
+        key_next_msg: "j",
+        key_prev_msg: "k",
+    };
+}
+
+/// Returns the 4 default smart inbox bucket rules (Focus, Feed, Screener, Junk).
+pub BucketRule[4] default_bucket_rules() {
+    return [
+        BucketRule { name: "Focus", spam_min: 0, spam_max: 15, imp_min: 60, imp_max: 100 },
+        BucketRule { name: "Feed", spam_min: 0, spam_max: 25, imp_min: 0, imp_max: 59 },
+        BucketRule { name: "Screener", spam_min: 16, spam_max: 70, imp_min: 0, imp_max: 100 },
+        BucketRule { name: "Junk", spam_min: 71, spam_max: 100, imp_min: 0, imp_max: 100 },
+    ];
+}
+
+/// Evaluates bucket rules top-to-bottom for a given score; returns `"Screener"` if none match.
+pub string match_bucket(BucketRule[] rules, AiScore* score) {
+    match (score.state) {
+        ScoreState.Pending => return "Screener",
+        ScoreState.Failed => return "Screener",
+        ScoreState.Scored => {}
+    }
+    for (r in rules) {
+        if (score.spam_pct >= r.spam_min && score.spam_pct <= r.spam_max &&
+            score.importance_pct >= r.imp_min && score.importance_pct <= r.imp_max) {
+            return r.name;
+        }
+    }
+    return "Screener";
+}
+
+test "default bucket rules classify expected ranges" {
+    BucketRule[4] rules = default_bucket_rules();
+
+    AiScore focus_sc = AiScore { email_id: 1, spam_pct: 5, importance_pct: 88, reason: "Direct", state: ScoreState.Scored };
+    assert_eq(match_bucket(rules, &focus_sc), "Focus");
+
+    AiScore feed_sc = AiScore { email_id: 2, spam_pct: 10, importance_pct: 30, reason: "Newsletter", state: ScoreState.Scored };
+    assert_eq(match_bucket(rules, &feed_sc), "Feed");
+
+    AiScore screen_sc = AiScore { email_id: 3, spam_pct: 40, importance_pct: 50, reason: "Cold outreach", state: ScoreState.Scored };
+    assert_eq(match_bucket(rules, &screen_sc), "Screener");
+
+    AiScore junk_sc = AiScore { email_id: 4, spam_pct: 92, importance_pct: 10, reason: "Spam", state: ScoreState.Scored };
+    assert_eq(match_bucket(rules, &junk_sc), "Junk");
+
+    AiScore pending_sc = AiScore { email_id: 5, spam_pct: 0, importance_pct: 0, reason: "", state: ScoreState.Pending };
+    assert_eq(match_bucket(rules, &pending_sc), "Screener");
+}

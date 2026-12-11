@@ -1,0 +1,2400 @@
+module views.shell;
+
+import mail;
+import mail.MailError;
+import model;
+import model.Account;
+import model.AiScore;
+import model.BucketRule;
+import model.Email;
+import model.EmailBody;
+import model.OutboxItem;
+import model.ScoreState;
+import model.UserOverride;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem.Allocator;
+import std.string as str;
+import std.time;
+import store.db.MailDb;
+import store.settings.SettingsStore;
+import sync.imap as sync_imap;
+import sync.outbox as sync_outbox;
+import triage.rules;
+import triage.worker;
+import triage.worker.TriageWorker;
+import ui;
+import ui.color.Color;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.cx.FrameKey;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.event.Key;
+import ui.style.Align;
+import ui.style.Overflow;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic;
+import uic.card;
+import uic.data;
+import uic.icons;
+import uic.icons.LucideIcon;
+import uic.inputs;
+import uic.layout_shell;
+import uic.text_area;
+import uic.text_area.TextArea;
+import uic.typography;
+import views.onboarding;
+import views.onboarding.OnboardingState;
+import views.settings_ui;
+import views.settings_ui.AccountSettingsState;
+import views.theme_mgr;
+import web.table;
+
+// Navigation view indices
+usize NAV_FOCUS = 0;
+usize NAV_FEED = 1;
+usize NAV_SCREENER = 2;
+usize NAV_JUNK = 3;
+usize NAV_ALL = 4;
+usize NAV_STARRED = 5;
+usize NAV_OUTBOX = 6;
+usize NAV_ARCHIVE = 7;
+usize NAV_TRASH = 8;
+
+// UI Action kinds
+u32 ACT_SELECT_NAV = 1;
+u32 ACT_SELECT_MSG = 2;
+u32 ACT_TOGGLE_COMPOSE = 3;
+u32 ACT_SEND = 4;
+u32 ACT_MOVE_BUCKET = 5;
+u32 ACT_CLEAR_OVERRIDE = 6;
+u32 ACT_TOGGLE_UNREAD_ONLY = 7;
+u32 ACT_TOGGLE_STAR = 8;
+u32 ACT_TOGGLE_READ = 9;
+u32 ACT_ARCHIVE = 10;
+u32 ACT_TRASH = 11;
+u32 ACT_REPLY = 12;
+u32 ACT_REFRESH = 13;
+u32 ACT_TOGGLE_SETTINGS = 14;
+u32 ACT_SETTINGS_SAVE = 15;
+u32 ACT_SETTINGS_TEST = 16;
+u32 ACT_SYNC_NOW = 17;
+u32 ACT_RESCREEN = 18;
+u32 ACT_TOGGLE_ACCOUNT_SWITCHER = 19;
+u32 ACT_SELECT_ACCOUNT = 20;
+u32 ACT_OPEN_ACCOUNTS_SETTINGS = 21;
+u32 ACT_SELECT_COMPOSE_ACCOUNT = 22;
+u32 ACT_CONFIRM_OK = 23;
+u32 ACT_CONFIRM_CANCEL = 24;
+
+f32 SIDEBAR_W = 224.0;
+f32 SIDEBAR_COLLAPSED_W = 54.0;
+f32 LIST_W = 340.0;
+f32 DETAIL_MIN_W = 500.0;
+
+pub struct MailEntry {
+    pub Email email;
+    pub string body_text;
+    pub AiScore score;
+    pub string bucket;
+    pub bool has_override;
+}
+
+pub struct VexMailView : ui.View {
+    pub mut MailDb* db;
+    pub mut SettingsStore* settings;
+    pub string config_dir;
+    pub string data_dir;
+    pub mut Allocator alloc;
+    pub List<Account> accounts;
+    pub u64 active_account_id;
+    pub bool account_switcher_open;
+    pub u64 compose_account_id;
+    pub List<MailEntry> entries;
+    pub List<OutboxItem> outbox_items;
+    pub BucketRule[4] rules;
+    pub usize active_nav;
+    pub bool sidebar_collapsed;
+    pub bool unread_only;
+    pub u64 selected_email_id;
+    pub bool composing;
+    pub bool show_settings;
+    pub u64 confirm_delete_email_id;
+    pub bool web_mode;
+    pub string status;
+    pub u64 next_outbox_id;
+    pub TextField search_input;
+    pub TextField to_input;
+    pub TextField subject_input;
+    pub TextArea composer;
+    pub AccountSettingsState account_cfg;
+    pub OnboardingState onboarding;
+    pub bool system_dark;
+    pub Option<TriageWorker> triage_worker;
+    pub u64 last_worker_version;
+}
+
+string nav_title(usize nav) {
+    if (nav == NAV_FOCUS) return "Focus";
+    if (nav == NAV_FEED) return "Feed";
+    if (nav == NAV_SCREENER) return "Screener";
+    if (nav == NAV_JUNK) return "Junk";
+    if (nav == NAV_ALL) return "All Mail";
+    if (nav == NAV_STARRED) return "Starred";
+    if (nav == NAV_OUTBOX) return "Outbox";
+    if (nav == NAV_ARCHIVE) return "Archive";
+    if (nav == NAV_TRASH) return "Trash";
+    return "Inbox";
+}
+
+string bucket_name_for_code(u64 code) {
+    if (code == 1) return "Focus";
+    if (code == 2) return "Feed";
+    if (code == 3) return "Screener";
+    if (code == 4) return "Junk";
+    return "Screener";
+}
+
+LucideIcon icon_for_bucket(string bucket) {
+    if (bucket == "Focus") return LucideIcon.Target;
+    if (bucket == "Feed") return LucideIcon.Newspaper;
+    if (bucket == "Screener") return LucideIcon.ShieldAlert;
+    if (bucket == "Junk") return LucideIcon.ShieldBan;
+    return LucideIcon.Inbox;
+}
+
+Color dot_color_for_bucket(string bucket, Theme* t) {
+    if (bucket == "Focus") return t.success;
+    if (bucket == "Feed") return t.accent;
+    if (bucket == "Screener") return t.warning;
+    if (bucket == "Junk") return t.danger;
+    return t.text_muted;
+}
+
+/// Computes 1-2 uppercase initials from a sender display name or email address.
+string sender_initials(mut Cx* cx, string name, string addr) {
+    mut string src = name;
+    if (src.len == 0) src = addr;
+    if (src.len == 0) return "?";
+
+    mut u8 c1 = src[0];
+    if (c1 >= 'a' && c1 <= 'z') c1 -= 32;
+
+    mut u8 c2 = 0;
+    for (i in 1..src.len) {
+        if ((src[i - 1] == ' ' || src[i - 1] == '.' || src[i - 1] == '_' || src[i - 1] == '@') && src[i] != ' ') {
+            mut u8 ch = src[i];
+            if (ch >= 'a' && ch <= 'z') ch -= 32;
+            c2 = ch;
+            break;
+        }
+    }
+    if (c2 == 0 && src.len > 1) {
+        mut u8 ch = src[1];
+        if (ch >= 'a' && ch <= 'z') ch -= 32;
+        c2 = ch;
+    }
+
+    if (c2 != 0) {
+        return cx.fmt("{}{}", [fmt.c(c1 as u32), fmt.c(c2 as u32)]);
+    }
+    return cx.fmt("{}", [fmt.c(c1 as u32)]);
+}
+
+/// Formats a Unix timestamp as `HH:MM` in UTC.
+string format_short_time(mut Cx* cx, i64 unix_secs) {
+    if (unix_secs <= 0) return "";
+    Option<time.DateTime> dt_opt = time.utc_from_unix(time.from_secs(unix_secs));
+    if (dt_opt.is_none()) return "";
+    time.DateTime dt = dt_opt.unwrap();
+    return cx.fmt("{:02}:{:02}", [fmt.u(dt.hour as u64), fmt.u(dt.minute as u64)]);
+}
+
+string format_full_time(mut Cx* cx, i64 unix_secs) {
+    if (unix_secs <= 0) return "";
+    Option<time.DateTime> dt_opt = time.utc_from_unix(time.from_secs(unix_secs));
+    if (dt_opt.is_none()) return "";
+    time.DateTime dt = dt_opt.unwrap();
+    return cx.fmt(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        [
+            fmt.u(dt.year as u64),
+            fmt.u(dt.month as u64),
+            fmt.u(dt.day as u64),
+            fmt.u(dt.hour as u64),
+            fmt.u(dt.minute as u64),
+        ],
+    );
+}
+
+/// Estimates how many characters fit in the reading pane at `font_size` based on viewport width.
+usize reader_wrap_cols(Cx* cx, bool sidebar_collapsed, f32 font_size, f32 extra_inset) {
+    mut f32 side_w = SIDEBAR_W;
+    if (sidebar_collapsed) side_w = SIDEBAR_COLLAPSED_W;
+    mut f32 avail = cx.viewport_w - side_w - LIST_W - extra_inset;
+    if (avail < DETAIL_MIN_W - extra_inset) {
+        avail = DETAIL_MIN_W - extra_inset;
+    }
+    f32 char_w = font_size * 0.57;
+    mut usize cols = (avail / char_w) as usize;
+    if (cols < 32) cols = 32;
+    if (cols > 110) cols = 110;
+    return cols;
+}
+
+/// Renders multi-line, word-wrapped text into a vertical column of selectable lines.
+mut Element* render_wrapped_text(string text, f32 font_size, Color col, usize max_cols, f32 line_gap) {
+    mut Element* container = ui.column().full_width().gap(line_gap);
+    mut str.SplitIter para_it = str.split(text, "\n");
+    while (true) {
+        Option<string> para_opt = para_it.next();
+        if (para_opt.is_none()) break;
+        string para = str.trim_end(para_opt.unwrap());
+        if (para.len == 0) {
+            _ = container.child(ui.div().height(font_size * 0.65));
+            continue;
+        }
+
+        mut usize pos = 0;
+        while (pos < para.len) {
+            while (pos < para.len && para[pos] == ' ') {
+                pos += 1;
+            }
+            if (pos >= para.len) break;
+
+            if (para.len - pos <= max_cols) {
+                string tail = str.slice(para, pos, para.len);
+                _ = container.child(
+                    ui.label(tail).text_size(font_size).text_color(col).selectable(true)
+                );
+                break;
+            }
+
+            usize limit = pos + max_cols;
+            mut usize cut = limit;
+            mut bool found_space = false;
+            mut usize scan = limit;
+            while (scan > pos) {
+                if (para[scan] == ' ') {
+                    cut = scan;
+                    found_space = true;
+                    break;
+                }
+                scan -= 1;
+            }
+            if (!found_space) {
+                cut = limit;
+            }
+            string line = str.trim_end(str.slice(para, pos, cut));
+            _ = container.child(
+                ui.label(line).text_size(font_size).text_color(col).selectable(true)
+            );
+            pos = cut;
+            if (found_space && pos < para.len && para[pos] == ' ') {
+                pos += 1;
+            }
+        }
+    }
+    return container;
+}
+
+/// Crisp native-style button with a Lucide icon and label (solid surfaces, no translucent glow).
+mut Element* icon_btn(
+    LucideIcon icon,
+    string label,
+    Color bg,
+    Color hover_bg,
+    Color border_col,
+    Color icon_col,
+    Color text_col,
+    Action act,
+) {
+    mut Element* el = ui.row()
+        .height(30.0)
+        .padding_xy(10.0, 0.0)
+        .gap(6.0)
+        .align_center()
+        .background(bg)
+        .hover(Visual.new().with_background(hover_bg))
+        .border(1.0, border_col)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .on_click_action(act)
+        .child(icons.lucide_styled(icon, 14.0, icon_col, 2.0).shrink(0.0));
+
+    if (label.len > 0) {
+        _ = el.child(ui.label(label).text_size(12.5).text_color(text_col).selectable(false).shrink(0.0));
+    }
+    return el;
+}
+
+usize nav_for_default_inbox(string s) {
+    if (str.eq_ignore_ascii_case(s, "feed")) return NAV_FEED;
+    if (str.eq_ignore_ascii_case(s, "screener")) return NAV_SCREENER;
+    if (str.eq_ignore_ascii_case(s, "junk")) return NAV_JUNK;
+    if (str.eq_ignore_ascii_case(s, "all")) return NAV_ALL;
+    return NAV_FOCUS;
+}
+
+/// Creates a `VexMailView` backed by `db` and `st`, loading initial messages and any recovered draft.
+pub VexMailView create(
+    mut Allocator alloc,
+    mut MailDb* db,
+    mut SettingsStore* st,
+    string config_dir,
+    string data_dir,
+    bool web_mode,
+) {
+    mut VexMailView v = VexMailView {
+        db: db,
+        settings: st,
+        config_dir: config_dir,
+        data_dir: data_dir,
+        alloc: alloc,
+        accounts: list.create<Account>(alloc),
+        active_account_id: 0,
+        account_switcher_open: false,
+        compose_account_id: 0,
+        entries: list.create<MailEntry>(alloc),
+        outbox_items: list.create<OutboxItem>(alloc),
+        rules: model.default_bucket_rules(),
+        active_nav: nav_for_default_inbox(st.value.default_inbox),
+        sidebar_collapsed: false,
+        unread_only: false,
+        selected_email_id: 0,
+        composing: false,
+        show_settings: false,
+        confirm_delete_email_id: 0,
+        web_mode: web_mode,
+        status: "Local mailbox ready",
+        next_outbox_id: 1,
+        search_input: TextField.create(alloc, "mail-search-field").placeholder("Search messages, senders..."),
+        to_input: TextField.create(alloc, "compose-to").placeholder("recipient@example.com"),
+        subject_input: TextField.create(alloc, "compose-subject").placeholder("Subject"),
+        composer: text_area.TextArea.create(alloc, "compose-body").placeholder("Write your reply or message..."),
+        account_cfg: settings_ui.create(alloc, st),
+        onboarding: onboarding.create(alloc, st),
+        system_dark: theme_mgr.detect_system_dark(),
+        triage_worker: none(),
+        last_worker_version: 0,
+    };
+    v.rules = rules.rules_from_settings(&st.value);
+    load_accounts(&mut v);
+    if (v.accounts.len() == 1) {
+        v.active_account_id = v.accounts.items()[0].id;
+    } else {
+        v.active_account_id = 0;
+    }
+    var w_res = worker.start(ctx.allocator, db, settings_ui.build_worker_config(st));
+    if (w_res.is_ok()) {
+        v.triage_worker = some(w_res.unwrap());
+    }
+    reload(&mut v);
+
+    Option<sync_outbox.RecoveredDraft> rec = sync_outbox.load_recovered_draft(data_dir, alloc);
+    if (rec.is_some()) {
+        sync_outbox.RecoveredDraft d = rec.unwrap();
+        v.to_input.set_text(d.to_addr);
+        v.subject_input.set_text(d.subject);
+        v.composer.set_text(d.body_text);
+        v.status = "Recovered unsaved draft (click New Message to resume)";
+    }
+    return v;
+}
+
+/// Releases UI control, list buffers, and stops the background triage worker.
+pub void destroy(mut VexMailView* self) {
+    if (self.triage_worker.is_some()) {
+        mut TriageWorker w = self.triage_worker.take().unwrap();
+        w.stop();
+    }
+    self.accounts.destroy();
+    self.entries.destroy();
+    self.outbox_items.destroy();
+    self.search_input.destroy();
+    self.to_input.destroy();
+    self.subject_input.destroy();
+    self.composer.destroy();
+    self.account_cfg.destroy();
+    self.onboarding.destroy();
+}
+
+/// Loads configured accounts from `MailDb`.
+void load_accounts(mut VexMailView* self) {
+    self.accounts.clear();
+    Result<List<Account>, table.TxError> res = self.db.list_accounts(self.alloc);
+    if (res.is_ok()) {
+        mut List<Account> loaded = res.unwrap();
+        defer loaded.destroy();
+        Account[] items = loaded.items();
+        for (i in 0..items.len) {
+            _ = self.accounts.push(items[i]);
+        }
+    }
+
+    validate_account_selection(self);
+}
+
+void validate_account_selection(mut VexMailView* self) {
+    mut u64 next_active = self.active_account_id;
+    mut u64 next_compose = self.compose_account_id;
+    {
+        Account[] items = self.accounts.items();
+        if (items.len == 0) {
+            next_active = 0;
+            next_compose = 0;
+        } else {
+            if (next_active != 0) {
+                mut bool found = false;
+                for (i in 0..items.len) {
+                    if (items[i].id == next_active) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) next_active = 0;
+            }
+            mut bool comp_found = false;
+            for (i in 0..items.len) {
+                if (items[i].id == next_compose) {
+                    comp_found = true;
+                    break;
+                }
+            }
+            if (!comp_found) {
+                if (next_active != 0) {
+                    next_compose = next_active;
+                } else {
+                    next_compose = items[0].id;
+                }
+            }
+        }
+    }
+    self.active_account_id = next_active;
+    self.compose_account_id = next_compose;
+}
+
+Option<Account> find_account(VexMailView* self, u64 id) {
+    Account[] items = self.accounts.items();
+    for (i in 0..items.len) {
+        if (items[i].id == id) return some(items[i]);
+    }
+    return none();
+}
+
+string account_short_label(VexMailView* self, u64 id) {
+    Option<Account> opt = find_account(self, id);
+    if (opt.is_none()) return "";
+    Account a = opt.unwrap();
+    if (a.name.len > 0) return a.name;
+    if (a.email.len > 0) return a.email;
+    return "";
+}
+
+usize count_outbox_for_active(VexMailView* self) {
+    OutboxItem[] ob = self.outbox_items.items();
+    if (self.active_account_id == 0) return ob.len;
+    mut usize n = 0;
+    for (i in 0..ob.len) {
+        if (ob[i].account_id == self.active_account_id) n += 1;
+    }
+    return n;
+}
+
+void select_first_visible_msg(mut VexMailView* self) {
+    mut u64 next_sel = 0;
+    {
+        MailEntry[] items = self.entries.items();
+        for (i in 0..items.len) {
+            if (matches_filter(self, &items[i])) {
+                next_sel = items[i].email.id;
+                break;
+            }
+        }
+    }
+    self.selected_email_id = next_sel;
+}
+
+/// Reloads messages, bodies, scores, overrides, and outbox items from `MailDb`.
+pub void reload(mut VexMailView* self) {
+    self.entries.clear();
+    self.outbox_items.clear();
+
+    mut List<Email> emails = self.db.list_emails(self.alloc) catch {
+        self.status = "Failed to load mailbox";
+        return;
+    };
+    defer emails.destroy();
+
+    self.rules = rules.rules_from_settings(&self.settings.value);
+    Email[] email_slice = emails.items();
+    for (i in 0..email_slice.len) {
+        Email e = email_slice[i];
+
+        mut string body_text = e.snippet;
+        Option<EmailBody> b_opt = self.db.get_body(e.id, self.alloc) ?? none<EmailBody>();
+        if (b_opt.is_some()) {
+            EmailBody b = b_opt.unwrap();
+            if (b.plain_text.len > 0) {
+                body_text = b.plain_text;
+            }
+        }
+
+        mut AiScore sc = AiScore {
+            email_id: e.id,
+            spam_pct: 0,
+            importance_pct: 50,
+            reason: "Pending AI screening",
+            state: ScoreState.Pending,
+            scored_at: 0,
+        };
+        Option<AiScore> s_opt = self.db.get_score(e.id, self.alloc) ?? none<AiScore>();
+        if (s_opt.is_some()) {
+            sc = s_opt.unwrap();
+        } else if (TriageWorker* w = self.triage_worker.as_ptr()) {
+            _ = w.enqueue(e.id);
+        }
+
+        Option<UserOverride> ov_opt = self.db.get_override(e.id, self.alloc) ?? none<UserOverride>();
+        rules.TriageDecision dec = rules.classify(
+            self.rules,
+            self.settings.value.sender_allowlist,
+            self.settings.value.sender_blocklist,
+            e.from_addr,
+            &sc,
+            ov_opt,
+        );
+
+        MailEntry entry = MailEntry {
+            email: e,
+            body_text: body_text,
+            score: sc,
+            bucket: dec.bucket,
+            has_override: ov_opt.is_some(),
+        };
+        _ = self.entries.push(entry);
+    }
+
+    if (self.entries.len() > 0 && self.selected_email_id == 0) {
+        self.selected_email_id = self.entries.items()[0].email.id;
+    }
+
+    Result<List<OutboxItem>, table.TxError> ob_res = self.db.list_outbox(self.alloc);
+    if (ob_res.is_ok()) {
+        mut List<OutboxItem> ob = ob_res.unwrap();
+        defer ob.destroy();
+        OutboxItem[] ob_slice = ob.items();
+        for (i in 0..ob_slice.len) {
+            _ = self.outbox_items.push(ob_slice[i]);
+            u64 id = ob_slice[i].id;
+            if (id >= self.next_outbox_id) {
+                self.next_outbox_id = id + 1;
+            }
+        }
+    }
+}
+
+bool contains_ci(string haystack, string needle) {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    usize limit = haystack.len - needle.len + 1;
+    for (i in 0..limit) {
+        mut bool matched = true;
+        for (j in 0..needle.len) {
+            mut u8 a = haystack[i + j];
+            mut u8 b = needle[j];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+bool entry_in_nav(VexMailView* self, MailEntry* entry, usize nav) {
+    if (self.active_account_id != 0 && entry.email.account_id != self.active_account_id) {
+        return false;
+    }
+    if (nav == NAV_TRASH) return entry.email.folder == "Trash";
+    if (nav == NAV_ARCHIVE) return entry.email.folder == "Archive";
+    if (entry.email.folder == "Trash" || entry.email.folder == "Archive") {
+        return false;
+    }
+    if (nav == NAV_ALL) return true;
+    if (nav == NAV_STARRED) return entry.email.flagged;
+    if (nav == NAV_FOCUS) return entry.bucket == self.rules[0].name;
+    if (nav == NAV_FEED) return entry.bucket == self.rules[1].name;
+    if (nav == NAV_SCREENER) return entry.bucket == self.rules[2].name;
+    if (nav == NAV_JUNK) return entry.bucket == self.rules[3].name;
+    return false;
+}
+
+bool matches_filter(VexMailView* self, MailEntry* entry) {
+    if (!entry_in_nav(self, entry, self.active_nav)) {
+        return false;
+    }
+    if (self.unread_only && !entry.email.unread) {
+        return false;
+    }
+    mut u8[256] q_buf = [];
+    string q = self.search_input.copy_text(&mut q_buf);
+    if (q.len == 0) {
+        return true;
+    }
+    if (contains_ci(entry.email.subject, q)) return true;
+    if (contains_ci(entry.email.from_addr, q)) return true;
+    if (contains_ci(entry.email.from_name, q)) return true;
+    if (contains_ci(entry.email.snippet, q)) return true;
+    return false;
+}
+
+usize count_badge_for_nav(VexMailView* self, usize nav) {
+    if (nav == NAV_OUTBOX) return count_outbox_for_active(self);
+    mut usize n = 0;
+    MailEntry[] items = self.entries.items();
+    for (i in 0..items.len) {
+        if (!entry_in_nav(self, &items[i], nav)) continue;
+        if (nav == NAV_ALL || nav == NAV_STARRED || nav == NAV_ARCHIVE || nav == NAV_TRASH) {
+            n += 1;
+        } else if (items[i].email.unread) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+mut Element* render_nav_row(
+    LucideIcon icon,
+    string label,
+    bool active,
+    usize count,
+    usize nav_idx,
+    mut Cx* cx,
+    Theme* t,
+) {
+    mut Color bg = Color.transparent();
+    mut Color bdr = Color.transparent();
+    mut Color icon_col = t.text_muted;
+    mut Color txt_col = t.text_muted;
+    if (active) {
+        bg = t.control;
+        bdr = t.border;
+        icon_col = t.text;
+        txt_col = t.text;
+    }
+
+    mut Element* row = ui.row()
+        .full_width()
+        .height(30.0)
+        .padding_xy(9.0, 0.0)
+        .gap(9.0)
+        .align_center()
+        .background(bg)
+        .border(1.0, bdr)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_SELECT_NAV, data: nav_idx as u64 })
+        .children([
+            icons.lucide_styled(icon, 14.5, icon_col, 2.0).shrink(0.0),
+            ui.label(label).text_size(13.0).text_color(txt_col).grow(1.0).min_width(0.0).truncate().selectable(false),
+        ]);
+
+    if (count > 0) {
+        string num = cx.fmt("{}", [fmt.u(count as u64)]);
+        _ = row.child(
+            ui.label(num).text_size(11.5).text_color(t.text_muted).selectable(false).shrink(0.0)
+        );
+    }
+    return row;
+}
+
+mut Element* render_account_switcher_item(
+    LucideIcon icon,
+    string primary,
+    string secondary,
+    bool active,
+    u64 account_id,
+    Theme* t,
+) {
+    mut Color bg = Color.transparent();
+    mut Color fg = t.text_muted;
+    if (active) {
+        bg = t.control;
+        fg = t.text;
+    }
+
+    mut Element* label_col = ui.column().grow(1.0).min_width(0.0).gap(1.0).children([
+        ui.label(primary).text_size(12.0).text_color(fg).truncate().selectable(false),
+    ]);
+    if (secondary.len > 0) {
+        _ = label_col.child(
+            ui.label(secondary).text_size(10.5).text_color(t.text_muted).truncate().selectable(false)
+        );
+    }
+
+    mut Element* row = ui.row()
+        .full_width()
+        .padding_xy(8.0, 6.0)
+        .gap(8.0)
+        .align_center()
+        .background(bg)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(5.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_SELECT_ACCOUNT, data: account_id })
+        .children([
+            icons.lucide_styled(icon, 13.5, fg, 2.0).shrink(0.0),
+            label_col,
+        ]);
+
+    if (active) {
+        _ = row.child(icons.lucide_styled(LucideIcon.Check, 13.0, t.accent, 2.2).shrink(0.0));
+    }
+    return row;
+}
+
+mut Element* render_sidebar(mut VexMailView* self, mut Cx* cx, Theme* t) {
+    mut string brand_title = "VexMail";
+    mut string acct_sub = "No account configured";
+    mut LucideIcon brand_lucide = LucideIcon.Mail;
+
+    usize acct_count = self.accounts.len();
+    if (acct_count > 0) {
+        if (self.active_account_id == 0) {
+            brand_title = "All Accounts";
+            brand_lucide = LucideIcon.Layers;
+            if (acct_count == 1) {
+                acct_sub = "1 account";
+            } else {
+                acct_sub = cx.fmt("{} accounts", [fmt.u(acct_count as u64)]);
+            }
+        } else {
+            Option<Account> cur_opt = find_account(self, self.active_account_id);
+            if (cur_opt.is_some()) {
+                Account cur = cur_opt.unwrap();
+                if (cur.name.len > 0) {
+                    brand_title = cur.name;
+                }
+                if (cur.email.len > 0) {
+                    acct_sub = cur.email;
+                } else if (cur.imap_host.len > 0) {
+                    acct_sub = cur.imap_host;
+                } else {
+                    acct_sub = cx.fmt("Account {}", [fmt.u(cur.id)]);
+                }
+            }
+        }
+    }
+
+    mut Element* brand_icon = ui.row()
+        .size(28.0, 28.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(t.control)
+        .border(1.0, t.border)
+        .rounded(6.0)
+        .child(icons.lucide_styled(brand_lucide, 15.0, t.text, 2.0));
+
+    mut LucideIcon chev = LucideIcon.ChevronDown;
+    mut Color brand_bg = Color.transparent();
+    mut Color brand_bdr = Color.transparent();
+    if (self.account_switcher_open) {
+        chev = LucideIcon.ChevronUp;
+        brand_bg = t.control;
+        brand_bdr = t.border;
+    }
+
+    mut Element* brand = ui.row()
+        .full_width()
+        .padding_xy(6.0, 6.0)
+        .gap(9.0)
+        .align_center()
+        .background(brand_bg)
+        .border(1.0, brand_bdr)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(7.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_TOGGLE_ACCOUNT_SWITCHER })
+        .children([
+            brand_icon,
+            ui.column().grow(1.0).min_width(0.0).gap(1.0).children([
+                typography.heading(brand_title, 4).truncate().selectable(false),
+                typography.muted(acct_sub).text_size(11.0).truncate().selectable(false),
+            ]),
+            icons.lucide_styled(chev, 13.5, t.text_muted, 2.0).shrink(0.0),
+        ]);
+
+    mut string comp_hint = self.settings.value.key_compose;
+    if (comp_hint.len == 1 && comp_hint[0] >= 'a' && comp_hint[0] <= 'z') {
+        comp_hint = cx.fmt("{}", [fmt.c((comp_hint[0] - 32) as u32)]);
+    }
+    mut Element* compose_btn = ui.row()
+        .full_width()
+        .height(34.0)
+        .padding_xy(12.0, 0.0)
+        .gap(8.0)
+        .align_center()
+        .background(t.accent)
+        .hover(Visual.new().with_background(t.accent_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_TOGGLE_COMPOSE })
+        .children([
+            icons.lucide_styled(LucideIcon.SquarePen, 14.5, t.accent_text, 1.9).shrink(0.0),
+            ui.label("New Message").text_size(13.0).text_color(t.accent_text).selectable(false).shrink(0.0),
+            ui.spacer(),
+            ui.label(comp_hint).text_size(11.0).text_color(t.accent_text).selectable(false).shrink(0.0),
+        ]);
+
+    mut Element* sidebar = ui.column()
+        .full_size()
+        .background(t.panel)
+        .padding(12.0)
+        .gap(3.0)
+        .clip();
+
+    _ = sidebar.child(brand);
+
+    if (self.account_switcher_open) {
+        mut Element* switcher = ui.column()
+            .full_width()
+            .padding(5.0)
+            .gap(2.0)
+            .background(t.surface)
+            .border(1.0, t.border)
+            .rounded(7.0);
+
+        mut string all_sub = "Combine all accounts";
+        if (acct_count == 1) {
+            all_sub = "1 account";
+        } else if (acct_count > 1) {
+            all_sub = cx.fmt("{} accounts combined", [fmt.u(acct_count as u64)]);
+        }
+        _ = switcher.child(
+            render_account_switcher_item(
+                LucideIcon.Layers,
+                "All Accounts",
+                all_sub,
+                self.active_account_id == 0,
+                0,
+                t,
+            )
+        );
+
+        if (acct_count > 0) {
+            _ = switcher.child(ui.div().padding_xy(2.0, 2.0).child(card.separator()));
+            Account[] items = self.accounts.items();
+            for (i in 0..items.len) {
+                mut string primary = items[i].name;
+                if (primary.len == 0) primary = items[i].email;
+                if (primary.len == 0) primary = cx.fmt("Account {}", [fmt.u(items[i].id)]);
+                mut string secondary = items[i].email;
+                if (secondary == primary) secondary = items[i].imap_host;
+                _ = switcher.child(
+                    render_account_switcher_item(
+                        LucideIcon.Mail,
+                        primary,
+                        secondary,
+                        self.active_account_id == items[i].id,
+                        items[i].id,
+                        t,
+                    )
+                );
+            }
+        }
+
+        _ = switcher.child(ui.div().padding_xy(2.0, 2.0).child(card.separator()));
+        _ = switcher.child(
+            ui.row()
+                .full_width()
+                .padding_xy(8.0, 6.0)
+                .gap(8.0)
+                .align_center()
+                .hover(Visual.new().with_background(t.control_hover))
+                .rounded(5.0)
+                .cursor(CursorIcon.Pointer)
+                .selectable(false)
+                .on_click_action(Action { kind: ACT_OPEN_ACCOUNTS_SETTINGS })
+                .children([
+                    icons.lucide_styled(LucideIcon.Plus, 13.5, t.accent, 2.0).shrink(0.0),
+                    ui.label("Manage Accounts...").text_size(12.0).text_color(t.text).truncate().selectable(false),
+                ])
+        );
+        _ = sidebar.child(switcher);
+    }
+
+    _ = sidebar.child(ui.div().height(6.0));
+    _ = sidebar.child(compose_btn);
+    _ = sidebar.child(ui.div().height(10.0));
+
+    _ = sidebar.child(ui.div().padding_xy(8.0, 4.0).child(typography.overline("SMART INBOXES").selectable(false)));
+    _ = sidebar.child(render_nav_row(LucideIcon.Target, self.rules[0].name, self.active_nav == NAV_FOCUS, count_badge_for_nav(self, NAV_FOCUS), NAV_FOCUS, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.Newspaper, self.rules[1].name, self.active_nav == NAV_FEED, count_badge_for_nav(self, NAV_FEED), NAV_FEED, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.ShieldAlert, self.rules[2].name, self.active_nav == NAV_SCREENER, count_badge_for_nav(self, NAV_SCREENER), NAV_SCREENER, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.ShieldBan, self.rules[3].name, self.active_nav == NAV_JUNK, count_badge_for_nav(self, NAV_JUNK), NAV_JUNK, cx, t));
+
+    if (TriageWorker* w = self.triage_worker.as_ptr()) {
+        u64 pend = w.pending_count();
+        if (pend > 0) {
+            string p_txt = cx.fmt("Screening {}...", [fmt.u(pend)]);
+            _ = sidebar.child(
+                ui.row().padding_xy(9.0, 4.0).gap(6.0).align_center().selectable(false).children([
+                    icons.lucide_styled(LucideIcon.Cpu, 12.5, t.accent, 2.0).shrink(0.0),
+                    ui.label(p_txt).text_size(11.5).text_color(t.text_muted).selectable(false),
+                ])
+            );
+        }
+    }
+
+    _ = sidebar.child(ui.div().padding_xy(0.0, 8.0).child(card.separator()));
+
+    _ = sidebar.child(ui.div().padding_xy(8.0, 4.0).child(typography.overline("MAILBOXES").selectable(false)));
+    _ = sidebar.child(render_nav_row(LucideIcon.Inbox, "All Mail", self.active_nav == NAV_ALL, count_badge_for_nav(self, NAV_ALL), NAV_ALL, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.Star, "Starred", self.active_nav == NAV_STARRED, count_badge_for_nav(self, NAV_STARRED), NAV_STARRED, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.Send, "Outbox", self.active_nav == NAV_OUTBOX, count_badge_for_nav(self, NAV_OUTBOX), NAV_OUTBOX, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.Archive, "Archive", self.active_nav == NAV_ARCHIVE, count_badge_for_nav(self, NAV_ARCHIVE), NAV_ARCHIVE, cx, t));
+    _ = sidebar.child(render_nav_row(LucideIcon.Trash2, "Trash", self.active_nav == NAV_TRASH, count_badge_for_nav(self, NAV_TRASH), NAV_TRASH, cx, t));
+
+    _ = sidebar.child(ui.spacer());
+
+    mut Color set_bg = t.surface;
+    mut Color set_fg = t.text_muted;
+    if (self.show_settings) {
+        set_bg = t.control;
+        set_fg = t.text;
+    }
+    mut Element* settings_row = ui.row()
+        .full_width()
+        .height(32.0)
+        .padding_xy(9.0, 0.0)
+        .gap(9.0)
+        .align_center()
+        .background(set_bg)
+        .hover(Visual.new().with_background(t.control_hover))
+        .border(1.0, t.border)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_TOGGLE_SETTINGS })
+        .children([
+            icons.lucide_styled(LucideIcon.Settings, 14.5, set_fg, 2.0).shrink(0.0),
+            ui.label("Settings").text_size(12.5).text_color(set_fg).selectable(false).truncate(),
+        ]);
+    _ = sidebar.child(settings_row);
+
+    return sidebar;
+}
+
+mut Element* render_rail_btn(LucideIcon icon, bool active, usize nav_idx, Theme* t) {
+    mut Color bg = Color.transparent();
+    mut Color bdr = Color.transparent();
+    mut Color fg = t.text_muted;
+    if (active) {
+        bg = t.control;
+        bdr = t.border;
+        fg = t.text;
+    }
+    return ui.row()
+        .size(34.0, 32.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(bg)
+        .border(1.0, bdr)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_SELECT_NAV, data: nav_idx as u64 })
+        .child(icons.lucide_styled(icon, 15.0, fg, 2.0));
+}
+
+mut Element* render_collapsed_sidebar(mut VexMailView* self, Theme* t) {
+    mut LucideIcon brand_lucide = LucideIcon.Mail;
+    if (self.accounts.len() > 0 && self.active_account_id == 0) {
+        brand_lucide = LucideIcon.Layers;
+    }
+    mut Element* brand_icon = ui.row()
+        .size(30.0, 30.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(t.control)
+        .border(1.0, t.border)
+        .hover(Visual.new().with_background(t.control_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_TOGGLE_ACCOUNT_SWITCHER })
+        .child(icons.lucide_styled(brand_lucide, 15.0, t.text, 2.0));
+
+    mut Element* compose_icon = ui.row()
+        .size(34.0, 34.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(t.accent)
+        .hover(Visual.new().with_background(t.accent_hover))
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_TOGGLE_COMPOSE })
+        .child(icons.lucide_styled(LucideIcon.SquarePen, 15.0, t.accent_text, 1.9));
+
+    return ui.column()
+        .full_size()
+        .background(t.panel)
+        .padding_xy(8.0, 12.0)
+        .gap(5.0)
+        .align_center()
+        .clip()
+        .children([
+            brand_icon,
+            ui.div().height(6.0),
+            compose_icon,
+            ui.div().height(8.0),
+            render_rail_btn(LucideIcon.Target, self.active_nav == NAV_FOCUS, NAV_FOCUS, t),
+            render_rail_btn(LucideIcon.Newspaper, self.active_nav == NAV_FEED, NAV_FEED, t),
+            render_rail_btn(LucideIcon.ShieldAlert, self.active_nav == NAV_SCREENER, NAV_SCREENER, t),
+            render_rail_btn(LucideIcon.ShieldBan, self.active_nav == NAV_JUNK, NAV_JUNK, t),
+            ui.div().full_width().padding_xy(2.0, 4.0).child(card.separator()),
+            render_rail_btn(LucideIcon.Inbox, self.active_nav == NAV_ALL, NAV_ALL, t),
+            render_rail_btn(LucideIcon.Star, self.active_nav == NAV_STARRED, NAV_STARRED, t),
+            render_rail_btn(LucideIcon.Send, self.active_nav == NAV_OUTBOX, NAV_OUTBOX, t),
+            render_rail_btn(LucideIcon.Archive, self.active_nav == NAV_ARCHIVE, NAV_ARCHIVE, t),
+            render_rail_btn(LucideIcon.Trash2, self.active_nav == NAV_TRASH, NAV_TRASH, t),
+            ui.spacer(),
+            ui.row()
+                .size(34.0, 32.0)
+                .shrink(0.0)
+                .align_center()
+                .justify_center()
+                .background(if_selected_bg(self.show_settings, t))
+                .border(1.0, t.border)
+                .hover(Visual.new().with_background(t.control_hover))
+                .rounded(6.0)
+                .cursor(CursorIcon.Pointer)
+                .selectable(false)
+                .on_click_action(Action { kind: ACT_TOGGLE_SETTINGS })
+                .child(icons.lucide_styled(LucideIcon.Settings, 15.0, t.text_muted, 2.0)),
+        ]);
+}
+
+Color if_selected_bg(bool active, Theme* t) {
+    if (active) return t.control;
+    return Color.transparent();
+}
+
+string if_trash_label(bool in_trash) {
+    if (in_trash) return "Delete Forever";
+    return "Trash";
+}
+
+mut Element* render_topbar(mut VexMailView* self, mut Cx* cx, Theme* t) {
+    string title = nav_title(self.active_nav);
+    mut usize visible_n = 0;
+    if (self.active_nav == NAV_OUTBOX) {
+        visible_n = count_outbox_for_active(self);
+    } else {
+        MailEntry[] items = self.entries.items();
+        for (i in 0..items.len) {
+            if (matches_filter(self, &items[i])) visible_n += 1;
+        }
+    }
+    string count_str = cx.fmt("{} messages", [fmt.u(visible_n as u64)]);
+
+    mut Color unread_bg = Color.transparent();
+    mut Color unread_bdr = Color.transparent();
+    mut Color unread_fg = t.text_muted;
+    if (self.unread_only) {
+        unread_bg = t.control;
+        unread_bdr = t.border;
+        unread_fg = t.text;
+    }
+
+    mut Element* search_box = ui.div()
+        .width(290.0)
+        .min_width(180.0)
+        .child(inputs.search_input("mail-search", &mut self.search_input, self.settings.value.key_search));
+
+    return ui.row()
+        .full_width()
+        .height(48.0)
+        .padding_xy(12.0, 0.0)
+        .gap(10.0)
+        .align_center()
+        .background(t.surface)
+        .clip()
+        .children([
+            layout_shell.sidebar_toggle("vexmail-sidebar-toggle", &mut self.sidebar_collapsed),
+            typography.heading(title, 3).selectable(false).shrink(0.0),
+            ui.label(count_str).text_size(12.0).text_color(t.text_muted).selectable(false).shrink(0.0),
+            ui.spacer(),
+            search_box,
+            ui.spacer(),
+            icon_btn(
+                LucideIcon.ListFilter,
+                "Unread",
+                unread_bg,
+                t.control_hover,
+                unread_bdr,
+                unread_fg,
+                unread_fg,
+                Action { kind: ACT_TOGGLE_UNREAD_ONLY },
+            ),
+            icon_btn(
+                LucideIcon.RefreshCw,
+                "Refresh",
+                Color.transparent(),
+                t.control_hover,
+                Color.transparent(),
+                t.text_muted,
+                t.text_muted,
+                Action { kind: ACT_REFRESH },
+            ),
+        ]);
+}
+
+mut Element* render_monogram(string initials, Theme* t) {
+    return ui.row()
+        .size(44.0, 44.0)
+        .shrink(0.0)
+        .align_center()
+        .justify_center()
+        .background(t.control)
+        .border(1.0, t.border)
+        .rounded(8.0)
+        .selectable(false)
+        .child(ui.label(initials).text_size(13.0).text_color(t.text_muted).selectable(false));
+}
+
+mut Element* render_email_row(MailEntry* entry, bool selected, bool show_bucket_tag, string account_tag, mut Cx* cx, Theme* t) {
+    mut string display_sender = entry.email.from_name;
+    if (display_sender.len == 0) display_sender = entry.email.from_addr;
+
+    string initials = sender_initials(cx, entry.email.from_name, entry.email.from_addr);
+    string short_time = format_short_time(cx, entry.email.date_unix);
+
+    mut Color row_bg = t.background;
+    if (selected) row_bg = t.control;
+
+    mut Color accent_bar = Color.transparent();
+    if (selected) accent_bar = t.accent;
+
+    mut Color sender_col = t.text_muted;
+    if (entry.email.unread || selected) sender_col = t.text;
+
+    mut Color subj_col = t.text_muted;
+    if (entry.email.unread || selected) subj_col = t.text;
+
+    mut Element* top_line = ui.row()
+        .full_width()
+        .gap(6.0)
+        .align_center();
+    if (entry.email.unread) {
+        _ = top_line.child(ui.div().size(6.0, 6.0).rounded(3.0).background(t.accent).shrink(0.0));
+    }
+    _ = top_line.child(
+        ui.label(display_sender).text_size(13.0).text_color(sender_col).grow(1.0).min_width(0.0).truncate().selectable(false)
+    );
+    if (entry.email.flagged) {
+        _ = top_line.child(icons.lucide_styled(LucideIcon.Star, 12.0, t.warning, 2.0).shrink(0.0));
+    }
+    _ = top_line.child(ui.label(short_time).text_size(11.0).text_color(t.text_muted).shrink(0.0).selectable(false));
+
+    mut Element* bottom_line = ui.row()
+        .full_width()
+        .gap(8.0)
+        .align_center()
+        .children([
+            ui.label(entry.email.snippet).text_size(12.0).text_color(t.text_muted).grow(1.0).min_width(0.0).truncate().selectable(false),
+        ]);
+    if (account_tag.len > 0) {
+        _ = bottom_line.child(
+            ui.label(account_tag).text_size(10.5).text_color(t.text_muted).selectable(false).shrink(0.0)
+        );
+    }
+    if (show_bucket_tag) {
+        _ = bottom_line.child(
+            ui.row().gap(4.0).align_center().shrink(0.0).selectable(false).children([
+                ui.div().size(6.0, 6.0).rounded(3.0).background(dot_color_for_bucket(entry.bucket, t)).shrink(0.0),
+                ui.label(entry.bucket).text_size(11.0).text_color(t.text_muted).selectable(false).shrink(0.0),
+            ])
+        );
+    }
+
+    mut Element* text_col = ui.column()
+        .grow(1.0)
+        .min_width(0.0)
+        .gap(3.0)
+        .clip()
+        .selectable(false)
+        .children([
+            top_line,
+            ui.label(entry.email.subject).text_size(13.0).text_color(subj_col).full_width().truncate().selectable(false),
+            bottom_line,
+        ]);
+
+    return ui.row()
+        .full_width()
+        .padding_xy(10.0, 11.0)
+        .gap(10.0)
+        .align_center()
+        .background(row_bg)
+        .hover(Visual.new().with_background(t.control_hover))
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .on_click_action(Action { kind: ACT_SELECT_MSG, data: entry.email.id })
+        .clip()
+        .children([
+            ui.div().width(2.5).height(44.0).rounded(2.0).background(accent_bar).shrink(0.0),
+            render_monogram(initials, t),
+            text_col,
+        ]);
+}
+
+mut Element* render_list_panel(mut VexMailView* self, mut Cx* cx, Theme* t) {
+    mut Element* scroller = ui.scroll_y("mail-list-scroll")
+        .width(LIST_W)
+        .min_width(LIST_W)
+        .shrink(0.0)
+        .full_height()
+        .background(t.background);
+
+    if (self.active_nav == NAV_OUTBOX) {
+        OutboxItem[] ob = self.outbox_items.items();
+        mut usize ob_visible = 0;
+        for (i in 0..ob.len) {
+            if (self.active_account_id != 0 && ob[i].account_id != self.active_account_id) continue;
+            ob_visible += 1;
+            mut string subj = ob[i].subject;
+            if (subj.len == 0) subj = "(No subject)";
+            mut string to_s = ob[i].to_addr;
+            if (to_s.len == 0) to_s = "(No recipient)";
+            _ = scroller.child(
+                ui.column().full_width().padding_xy(14.0, 12.0).gap(4.0).selectable(false).children([
+                    ui.row().full_width().gap(8.0).align_center().children([
+                        icons.lucide_muted(LucideIcon.Send, 13.0).shrink(0.0),
+                        ui.label(to_s).text_size(13.0).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false),
+                        ui.label("Queued").text_size(11.0).text_color(t.text_muted).selectable(false).shrink(0.0),
+                    ]),
+                    ui.label(subj).text_size(13.0).text_color(t.text_muted).full_width().truncate().selectable(false),
+                    ui.label(ob[i].body_text).text_size(12.0).text_color(t.text_muted).full_width().truncate().selectable(false),
+                ])
+            );
+            _ = scroller.child(card.separator());
+        }
+        if (ob_visible == 0) {
+            _ = scroller.child(
+                ui.column().full_width().padding(32.0).gap(8.0).align_center().children([
+                    icons.lucide_muted(LucideIcon.Send, 26.0),
+                    typography.heading("Outbox is empty", 4).selectable(false),
+                    typography.muted("Messages you send will queue here.").selectable(false),
+                ])
+            );
+        }
+        return scroller;
+    }
+
+    bool show_bucket = self.active_nav == NAV_ALL || self.active_nav == NAV_STARRED;
+    bool show_acct_tag = self.active_account_id == 0 && self.accounts.len() > 1;
+    MailEntry[] items = self.entries.items();
+    mut usize visible_count = 0;
+    for (i in 0..items.len) {
+        if (!matches_filter(self, &items[i])) continue;
+        visible_count += 1;
+        bool is_sel = items[i].email.id == self.selected_email_id && !self.composing;
+        mut string acct_tag = "";
+        if (show_acct_tag) acct_tag = account_short_label(self, items[i].email.account_id);
+        _ = scroller.child(render_email_row(&items[i], is_sel, show_bucket, acct_tag, cx, t));
+        _ = scroller.child(card.separator());
+    }
+
+    if (visible_count == 0) {
+        _ = scroller.child(
+            ui.column().full_width().padding(40.0).gap(10.0).align_center().children([
+                icons.lucide_muted(LucideIcon.Inbox, 30.0),
+                typography.heading("You're all caught up", 4).selectable(false),
+                typography.muted("No messages match this view.").selectable(false),
+            ])
+        );
+    }
+
+    return scroller;
+}
+
+mut Element* render_composer_panel(mut VexMailView* self, Theme* t) {
+    mut Element* header = ui.row()
+        .full_width()
+        .height(48.0)
+        .padding_xy(20.0, 0.0)
+        .gap(10.0)
+        .align_center()
+        .background(t.surface)
+        .children([
+            icons.lucide_styled(LucideIcon.SquarePen, 16.0, t.text, 2.0).shrink(0.0),
+            typography.heading("New Message", 4).selectable(false).shrink(0.0),
+            ui.spacer(),
+            icon_btn(
+                LucideIcon.X,
+                "Discard",
+                Color.transparent(),
+                t.control_hover,
+                t.border,
+                t.text_muted,
+                t.text_muted,
+                Action { kind: ACT_TOGGLE_COMPOSE },
+            ),
+        ]);
+
+    mut Element* form = ui.column()
+        .grow(1.0)
+        .full_width()
+        .padding(20.0)
+        .gap(14.0);
+
+    if (self.accounts.len() > 1) {
+        mut Element* from_row = ui.row().full_width().gap(6.0).align_center();
+        _ = from_row.child(ui.label("From").text_size(12.0).text_color(t.text_muted).selectable(false).shrink(0.0));
+        Account[] accts = self.accounts.items();
+        for (i in 0..accts.len) {
+            bool is_sel = accts[i].id == self.compose_account_id;
+            mut string lbl = accts[i].email;
+            if (lbl.len == 0) lbl = accts[i].name;
+            if (lbl.len == 0) lbl = "Account";
+            mut Color bg = t.panel;
+            mut Color bdr = t.border;
+            mut Color fg = t.text_muted;
+            if (is_sel) {
+                bg = t.control;
+                bdr = t.accent;
+                fg = t.text;
+            }
+            _ = from_row.child(
+                icon_btn(
+                    LucideIcon.Mail,
+                    lbl,
+                    bg,
+                    t.control_hover,
+                    bdr,
+                    fg,
+                    fg,
+                    Action { kind: ACT_SELECT_COMPOSE_ACCOUNT, data: accts[i].id },
+                )
+            );
+        }
+        _ = form.child(from_row);
+    }
+
+    _ = form.child(inputs.field("To", "", inputs.text_field(&mut self.to_input).full_width()));
+    _ = form.child(inputs.field("Subject", "", inputs.text_field(&mut self.subject_input).full_width()));
+    _ = form.child(inputs.field("Message", "", uic.text_area(&mut self.composer, 320.0)));
+    _ = form.child(
+        ui.row().full_width().gap(10.0).align_center().children([
+            icon_btn(
+                LucideIcon.Send,
+                "Send Message",
+                t.accent,
+                t.accent_hover,
+                t.accent,
+                t.accent_text,
+                t.accent_text,
+                Action { kind: ACT_SEND },
+            ),
+            icon_btn(
+                LucideIcon.X,
+                "Cancel",
+                t.control,
+                t.control_hover,
+                t.border,
+                t.text_muted,
+                t.text,
+                Action { kind: ACT_TOGGLE_COMPOSE },
+            ),
+            ui.spacer(),
+            typography.muted("Queued to local Outbox").selectable(false).shrink(0.0),
+        ])
+    );
+
+    return ui.column()
+        .grow(1.0)
+        .min_width(DETAIL_MIN_W)
+        .shrink(0.0)
+        .full_height()
+        .background(t.surface)
+        .clip()
+        .children([
+            header,
+            card.separator(),
+            form,
+        ]);
+}
+
+mut Element* render_reader_panel(mut VexMailView* self, mut Cx* cx, Theme* t) {
+    MailEntry[] items = self.entries.items();
+    mut Option<usize> sel_idx = none();
+    for (i in 0..items.len) {
+        if (items[i].email.id == self.selected_email_id) {
+            sel_idx = some(i);
+            break;
+        }
+    }
+
+    if (sel_idx.is_none()) {
+        return ui.column()
+            .grow(1.0)
+            .min_width(DETAIL_MIN_W)
+            .shrink(0.0)
+            .full_height()
+            .background(t.surface)
+            .align_center()
+            .justify_center()
+            .gap(12.0)
+            .children([
+                icons.lucide_muted(LucideIcon.Mail, 38.0),
+                typography.heading("Select a message to read", 3).selectable(false),
+                typography.muted("Choose an email from the list or click New Message to compose.").selectable(false),
+            ]);
+    }
+
+    MailEntry* cur = &items[sel_idx.unwrap()];
+    mut string star_label = "Star";
+    mut Color star_icon_col = t.text_muted;
+    if (cur.email.flagged) {
+        star_label = "Starred";
+        star_icon_col = t.warning;
+    }
+
+    mut string read_label = "Mark Unread";
+    mut LucideIcon read_icon = LucideIcon.Mail;
+    if (cur.email.unread) {
+        read_label = "Mark Read";
+        read_icon = LucideIcon.MailOpen;
+    }
+
+    // Native icon + label action toolbar
+    mut Element* toolbar = ui.row()
+        .full_width()
+        .height(48.0)
+        .padding_xy(20.0, 0.0)
+        .gap(8.0)
+        .align_center()
+        .background(t.surface)
+        .clip()
+        .children([
+            icon_btn(
+                LucideIcon.Reply,
+                "Reply",
+                t.accent,
+                t.accent_hover,
+                t.accent,
+                t.accent_text,
+                t.accent_text,
+                Action { kind: ACT_REPLY },
+            ),
+            icon_btn(
+                LucideIcon.Archive,
+                "Archive",
+                t.control,
+                t.control_hover,
+                t.border,
+                t.text_muted,
+                t.text,
+                Action { kind: ACT_ARCHIVE },
+            ),
+            icon_btn(
+                LucideIcon.Star,
+                star_label,
+                t.control,
+                t.control_hover,
+                t.border,
+                star_icon_col,
+                t.text,
+                Action { kind: ACT_TOGGLE_STAR },
+            ),
+            icon_btn(
+                read_icon,
+                read_label,
+                Color.transparent(),
+                t.control_hover,
+                t.border,
+                t.text_muted,
+                t.text_muted,
+                Action { kind: ACT_TOGGLE_READ },
+            ),
+            ui.spacer(),
+            icon_btn(
+                LucideIcon.Trash2,
+                if_trash_label(cur.email.folder == "Trash"),
+                t.control,
+                t.control_hover,
+                t.border,
+                t.danger,
+                t.danger,
+                Action { kind: ACT_TRASH },
+            ),
+        ]);
+
+    // Message header with wrapped subject
+    mut string display_sender = cur.email.from_name;
+    if (display_sender.len == 0) display_sender = cur.email.from_addr;
+    string initials = sender_initials(cx, cur.email.from_name, cur.email.from_addr);
+    string from_line = cx.fmt("{} <{}>", [fmt.s(display_sender), fmt.s(cur.email.from_addr)]);
+    string to_line = cx.fmt("To: {}", [fmt.s(cur.email.to_addr)]);
+    string full_time = format_full_time(cx, cur.email.date_unix);
+
+    usize subj_cols = reader_wrap_cols(cx, self.sidebar_collapsed, 19.0, 110.0);
+    mut Element* subject_row = ui.row()
+        .full_width()
+        .gap(12.0)
+        .align(Align.Start)
+        .children([
+            ui.div().grow(1.0).min_width(0.0).child(
+                render_wrapped_text(cur.email.subject, 19.0, t.text, subj_cols, 4.0)
+            ),
+            ui.row()
+                .height(24.0)
+                .padding_xy(8.0, 0.0)
+                .gap(5.0)
+                .align_center()
+                .background(t.control)
+                .border(1.0, t.border)
+                .rounded(5.0)
+                .shrink(0.0)
+                .selectable(false)
+                .children([
+                    icons.lucide_styled(icon_for_bucket(cur.bucket), 12.0, dot_color_for_bucket(cur.bucket, t), 1.9).shrink(0.0),
+                    ui.label(cur.bucket).text_size(11.5).text_color(t.text).selectable(false).shrink(0.0),
+                ]),
+        ]);
+
+    mut Element* sender_row = ui.row()
+        .full_width()
+        .gap(12.0)
+        .align_center()
+        .children([
+            ui.row()
+                .size(34.0, 34.0)
+                .shrink(0.0)
+                .align_center()
+                .justify_center()
+                .background(t.control)
+                .border(1.0, t.border)
+                .rounded(7.0)
+                .selectable(false)
+                .child(ui.label(initials).text_size(12.5).text_color(t.text).selectable(false)),
+            ui.column().grow(1.0).min_width(0.0).gap(2.0).children([
+                ui.label(from_line).text_size(13.5).text_color(t.text).selectable(true).truncate(),
+                typography.muted(to_line).text_size(12.0).truncate(),
+            ]),
+            typography.muted(full_time).text_size(12.0).shrink(0.0),
+        ]);
+
+    // Solid, understated triage strip (no translucent/glow styling)
+    mut string triage_summary = cx.fmt(
+        "Triage: {}% spam · {}% important",
+        [fmt.u(cur.score.spam_pct as u64), fmt.u(cur.score.importance_pct as u64)],
+    );
+    if (cur.has_override) {
+        triage_summary = cx.fmt(
+            "Moved to {} (AI: {}% spam · {}% important)",
+            [fmt.s(cur.bucket), fmt.u(cur.score.spam_pct as u64), fmt.u(cur.score.importance_pct as u64)],
+        );
+    }
+    usize reason_cols = reader_wrap_cols(cx, self.sidebar_collapsed, 12.5, 96.0);
+
+    mut Element* move_row = ui.row()
+        .full_width()
+        .gap(6.0)
+        .align_center()
+        .children([
+            typography.muted("Move:").text_size(11.5).selectable(false).shrink(0.0),
+            icon_btn(LucideIcon.Target, "Focus", t.control, t.control_hover, t.border, t.text_muted, t.text, Action { kind: ACT_MOVE_BUCKET, data: 1 }),
+            icon_btn(LucideIcon.Newspaper, "Feed", t.control, t.control_hover, t.border, t.text_muted, t.text, Action { kind: ACT_MOVE_BUCKET, data: 2 }),
+            icon_btn(LucideIcon.ShieldAlert, "Screener", t.control, t.control_hover, t.border, t.text_muted, t.text, Action { kind: ACT_MOVE_BUCKET, data: 3 }),
+            icon_btn(LucideIcon.ShieldBan, "Junk", t.control, t.control_hover, t.border, t.text_muted, t.text, Action { kind: ACT_MOVE_BUCKET, data: 4 }),
+        ]);
+    if (cur.has_override) {
+        _ = move_row.child(
+            icon_btn(LucideIcon.RotateCcw, "Reset", Color.transparent(), t.control_hover, t.border, t.text_muted, t.text_muted, Action { kind: ACT_CLEAR_OVERRIDE })
+        );
+    }
+
+    mut Element* triage_bar = ui.column()
+        .full_width()
+        .background(t.panel)
+        .border(1.0, t.border)
+        .rounded(8.0)
+        .padding(12.0)
+        .gap(8.0)
+        .children([
+            ui.row().full_width().gap(7.0).align_center().children([
+                icons.lucide_styled(LucideIcon.Cpu, 13.5, t.text_muted, 2.0).shrink(0.0),
+                ui.label(triage_summary).text_size(12.5).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false),
+                icon_btn(LucideIcon.RefreshCw, "Re-screen", Color.transparent(), t.control_hover, t.border, t.text_muted, t.text_muted, Action { kind: ACT_RESCREEN }),
+            ]),
+            render_wrapped_text(cur.score.reason, 12.5, t.text_muted, reason_cols, 3.0),
+            move_row,
+        ]);
+
+    // Word-wrapped message body
+    usize body_cols = reader_wrap_cols(cx, self.sidebar_collapsed, 14.0, 104.0);
+    mut Element* body_box = ui.column()
+        .full_width()
+        .padding(20.0)
+        .background(t.background)
+        .border(1.0, t.border)
+        .rounded(8.0)
+        .child(render_wrapped_text(cur.body_text, 14.0, t.text, body_cols, 5.0));
+
+    mut Element* quick_reply = ui.row()
+        .full_width()
+        .gap(10.0)
+        .children([
+            icon_btn(
+                LucideIcon.Reply,
+                "Reply",
+                t.control,
+                t.control_hover,
+                t.border,
+                t.text,
+                t.text,
+                Action { kind: ACT_REPLY },
+            ),
+        ]);
+
+    mut Element* reader_scroll = ui.scroll_y("mail-reader-scroll")
+        .grow(1.0)
+        .full_width()
+        .child(
+            ui.column()
+                .full_width()
+                .padding(24.0)
+                .gap(16.0)
+                .children([
+                    subject_row,
+                    sender_row,
+                    triage_bar,
+                    card.separator(),
+                    body_box,
+                    quick_reply,
+                ])
+        );
+
+    return ui.column()
+        .grow(1.0)
+        .min_width(DETAIL_MIN_W)
+        .shrink(0.0)
+        .full_height()
+        .background(t.surface)
+        .clip()
+        .children([
+            toolbar,
+            card.separator(),
+            reader_scroll,
+        ]);
+}
+
+mut Element* render_detail_panel(mut VexMailView* self, mut Cx* cx, Theme* t) {
+    if (self.composing) {
+        return render_composer_panel(self, t);
+    }
+    return render_reader_panel(self, cx, t);
+}
+
+bool cp_matches_binding(u32 cp, string binding) {
+    if (binding.len == 0) return false;
+    mut u8 want = binding[0];
+    if (want >= 'A' && want <= 'Z') want += 32;
+    mut u32 got = cp;
+    if (got >= ('A' as u32) && got <= ('Z' as u32)) got += 32;
+    return got == (want as u32);
+}
+
+void step_selected_msg(mut VexMailView* self, bool next_dir) {
+    mut u64 prev_id = 0;
+    mut u64 next_id = 0;
+    mut bool found_cur = false;
+    {
+        MailEntry[] items = self.entries.items();
+        for (i in 0..items.len) {
+            if (!matches_filter(self, &items[i])) continue;
+            u64 id = items[i].email.id;
+            if (found_cur) {
+                next_id = id;
+                break;
+            }
+            if (id == self.selected_email_id) {
+                found_cur = true;
+            } else {
+                prev_id = id;
+            }
+        }
+    }
+    if (next_dir && next_id != 0) {
+        self.selected_email_id = next_id;
+    } else if (!next_dir && prev_id != 0) {
+        self.selected_email_id = prev_id;
+    } else if (!found_cur) {
+        select_first_visible_msg(self);
+    }
+}
+
+void handle_shortcuts(mut VexMailView* self, mut Cx* cx) {
+    // Handle Escape even while an input is focused (blur input first, or close modal/composer).
+    for (i in 0..cx.key_count()) {
+        FrameKey fk = cx.key_at(i);
+        if (fk.key == Key.Escape) {
+            if (self.account_cfg.recording_shortcut.is_some()) {
+                self.account_cfg.recording_shortcut = none();
+                cx.request_redraw();
+            } else if ((cx.focused_id as u64) != 0) {
+                cx.blur();
+                cx.request_redraw();
+            } else if (self.confirm_delete_email_id != 0) {
+                self.confirm_delete_email_id = 0;
+                cx.request_redraw();
+            } else if (self.account_cfg.confirm_kind != settings_ui.CONFIRM_NONE) {
+                settings_ui.cancel_confirm(&mut self.account_cfg);
+                cx.request_redraw();
+            } else if (self.show_settings) {
+                self.show_settings = false;
+                cx.request_redraw();
+            } else if (self.account_switcher_open) {
+                self.account_switcher_open = false;
+                cx.request_redraw();
+            } else if (self.composing) {
+                self.composing = false;
+                cx.request_redraw();
+            }
+            return;
+        }
+    }
+
+    // Single-key shortcuts only fire when no modal or text field is active.
+    if (
+        self.onboarding.active ||
+        self.show_settings ||
+        self.confirm_delete_email_id != 0 ||
+        self.account_cfg.confirm_kind != settings_ui.CONFIRM_NONE ||
+        (cx.focused_id as u64) != 0
+    ) {
+        return;
+    }
+
+    for (i in 0..cx.text_input_count()) {
+        u32 cp = cx.text_input_at(i);
+        if (cp_matches_binding(cp, self.settings.value.key_search)) {
+            cx.focus(self.search_input.id);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_compose)) {
+            validate_account_selection(self);
+            self.composing = true;
+            cx.focus(self.to_input.id);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_sidebar)) {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_reply)) {
+            on_action(self, Action { kind: ACT_REPLY }, cx);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_archive)) {
+            on_action(self, Action { kind: ACT_ARCHIVE }, cx);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_star)) {
+            on_action(self, Action { kind: ACT_TOGGLE_STAR }, cx);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_trash)) {
+            on_action(self, Action { kind: ACT_TRASH }, cx);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_next_msg)) {
+            step_selected_msg(self, true);
+            cx.request_redraw();
+            return;
+        }
+        if (cp_matches_binding(cp, self.settings.value.key_prev_msg)) {
+            step_selected_msg(self, false);
+            cx.request_redraw();
+            return;
+        }
+    }
+}
+
+pub mut Element* render(mut VexMailView* self, mut Cx* cx) {
+    // Poll background triage worker for newly scored emails.
+    mut bool need_reload = false;
+    mut u64 next_ver = self.last_worker_version;
+    mut u64 pend_now = 0;
+    if (TriageWorker* w = self.triage_worker.as_ptr()) {
+        next_ver = w.state_version();
+        pend_now = w.pending_count();
+    }
+    if (next_ver != self.last_worker_version) {
+        self.last_worker_version = next_ver;
+        need_reload = true;
+    }
+    if (pend_now > 0) {
+        cx.request_redraw();
+    }
+    if (need_reload) {
+        reload(self);
+    }
+
+    Theme* t = cx.theme();
+
+    mut Element* expanded_side = render_sidebar(self, cx, t);
+    mut Element* collapsed_side = render_collapsed_sidebar(self, t);
+    mut Element* sidebar = layout_shell.collapsible_sidebar(
+        "vexmail-sidebar",
+        &mut self.sidebar_collapsed,
+        SIDEBAR_W,
+        SIDEBAR_COLLAPSED_W,
+        expanded_side,
+        collapsed_side,
+    );
+    mut Element* topbar = render_topbar(self, cx, t);
+    mut Element* list_panel = render_list_panel(self, cx, t);
+    mut Element* detail_panel = render_detail_panel(self, cx, t);
+
+    mut Element* content = ui.row()
+        .id("mail-panes-scroll")
+        .full_size()
+        .children([
+            list_panel,
+            ui.div().width(1.0).full_height().background(t.border).shrink(0.0),
+            detail_panel,
+        ]);
+    content.style.overflow = Overflow.Scroll;
+
+    string status_left = cx.fmt("{} · {} total", [fmt.s(self.status), fmt.u(self.entries.len() as u64)]);
+    mut Element* bottom_bar = layout_shell.status_bar(
+        [
+            ui.label(status_left).text_size(11.0).text_color(t.text_muted).selectable(false),
+        ],
+        [
+            ui.label("VexMail v0.1.0").text_size(11.0).text_color(t.text_muted).selectable(false),
+        ],
+    );
+
+    mut Element? overlay = null;
+    if (self.onboarding.active) {
+        mut Element* wiz = onboarding.render(
+            &mut self.onboarding,
+            self.settings,
+            self.db,
+            &mut self.accounts,
+            self.config_dir,
+            self.data_dir,
+            self.system_dark,
+            self.alloc,
+            t,
+        );
+        if (self.onboarding.theme_dirty) {
+            self.onboarding.theme_dirty = false;
+            self.account_cfg.theme_mode_idx = self.onboarding.mode_idx;
+            self.account_cfg.theme_preset_idx = self.onboarding.preset_idx;
+            cx.set_theme(theme_mgr.resolve_theme(self.settings.value.theme, self.settings.value.theme_preset, self.system_dark));
+        }
+        if (self.onboarding.finished_now) {
+            self.onboarding.finished_now = false;
+            self.account_cfg.theme_mode_idx = self.onboarding.mode_idx;
+            self.account_cfg.theme_preset_idx = self.onboarding.preset_idx;
+            self.account_cfg.ai_compute_idx = self.onboarding.compute_idx;
+            self.account_cfg.local_models_dirty = true;
+            if (self.accounts.len() == 1) {
+                self.active_account_id = self.accounts.items()[0].id;
+            }
+            validate_account_selection(self);
+            if (TriageWorker* w = self.triage_worker.as_ptr()) {
+                w.reload_config(settings_ui.build_worker_config(self.settings));
+            }
+            reload(self);
+            self.status = "Welcome to VexMail";
+        }
+        overlay = data.modal_backdrop(wiz);
+    } else if (self.confirm_delete_email_id != 0) {
+        mut Element* dlg = settings_ui.render_confirm_dialog(
+            "Delete message permanently?",
+            "This message will be permanently erased from this device.",
+            "This action cannot be undone.",
+            "Delete Forever",
+            Action { kind: ACT_CONFIRM_CANCEL },
+            Action { kind: ACT_CONFIRM_OK },
+            t,
+        );
+        overlay = data.modal_backdrop(dlg);
+    } else if (self.account_cfg.confirm_kind == settings_ui.CONFIRM_DELETE_ACCOUNT) {
+        string line1 = cx.fmt(
+            "Remove \"{}\" from VexMail?",
+            [fmt.s(self.account_cfg.confirm_target_label)],
+        );
+        mut Element* dlg = settings_ui.render_confirm_dialog(
+            "Remove account?",
+            line1,
+            "All locally cached emails for this account will be wiped.",
+            "Remove & Wipe",
+            Action { kind: ACT_CONFIRM_CANCEL },
+            Action { kind: ACT_CONFIRM_OK },
+            t,
+        );
+        overlay = data.modal_backdrop(dlg);
+    } else if (self.account_cfg.confirm_kind == settings_ui.CONFIRM_DELETE_MODEL) {
+        string line1 = cx.fmt(
+            "Delete \"{}\" from disk?",
+            [fmt.s(self.account_cfg.confirm_target_label)],
+        );
+        mut Element* dlg = settings_ui.render_confirm_dialog(
+            "Delete local AI model?",
+            line1,
+            "You can re-download it later from Local AI & Models.",
+            "Delete Model",
+            Action { kind: ACT_CONFIRM_CANCEL },
+            Action { kind: ACT_CONFIRM_OK },
+            t,
+        );
+        overlay = data.modal_backdrop(dlg);
+    } else if (self.show_settings) {
+        mut Element* dialog = settings_ui.render(
+            &mut self.account_cfg,
+            self.settings,
+            self.db,
+            &mut self.accounts,
+            self.config_dir,
+            self.data_dir,
+            self.system_dark,
+            self.alloc,
+            t,
+            Action { kind: ACT_SETTINGS_TEST },
+            Action { kind: ACT_SYNC_NOW },
+            Action { kind: ACT_TOGGLE_SETTINGS },
+        );
+        if (self.account_cfg.theme_dirty) {
+            self.account_cfg.theme_dirty = false;
+            cx.set_theme(theme_mgr.resolve_theme(self.settings.value.theme, self.settings.value.theme_preset, self.system_dark));
+        }
+        if (self.account_cfg.accounts_dirty) {
+            self.account_cfg.accounts_dirty = false;
+            validate_account_selection(self);
+            reload(self);
+            select_first_visible_msg(self);
+        }
+        if (self.account_cfg.ai_config_dirty) {
+            self.account_cfg.ai_config_dirty = false;
+            self.rules = rules.rules_from_settings(&self.settings.value);
+            if (TriageWorker* w = self.triage_worker.as_ptr()) {
+                w.reload_config(settings_ui.build_worker_config(self.settings));
+            }
+            reload(self);
+        }
+        overlay = data.modal_backdrop(dialog);
+    }
+
+    handle_shortcuts(self, cx);
+    return layout_shell.app_shell(sidebar, topbar, content, bottom_bar, overlay);
+}
+
+void update_selected_email(mut VexMailView* self, u64 id, bool toggle_star, bool toggle_read, string new_folder) {
+    mut Option<Email> to_save = none();
+    {
+        mut MailEntry[] items = self.entries.items_mut();
+        for (i in 0..items.len) {
+            if (items[i].email.id == id) {
+                if (toggle_star) items[i].email.flagged = !items[i].email.flagged;
+                if (toggle_read) items[i].email.unread = !items[i].email.unread;
+                if (new_folder.len > 0) items[i].email.folder = new_folder;
+                to_save = some(items[i].email);
+                break;
+            }
+        }
+    }
+    if (to_save.is_some()) {
+        Email updated = to_save.unwrap();
+        _ = self.db.put_email(&updated);
+    }
+}
+
+void run_sync_and_outbox(mut VexMailView* self) {
+    mut bool did_remote = false;
+    mut u64 total_fetched = 0;
+    mut u64 total_updated = 0;
+    mut u64 total_sent = 0;
+    mut u64 synced_accts = 0;
+    mut string last_err = "";
+
+    usize acct_len = self.accounts.len();
+    for (i in 0..acct_len) {
+        Account acct = self.accounts.items()[i];
+        if (self.active_account_id != 0 && acct.id != self.active_account_id) {
+            continue;
+        }
+
+        Option<sync_imap.ImapConfig> imap_opt = settings_ui.build_imap_config(&acct, self.config_dir, self.alloc);
+        if (imap_opt.is_some()) {
+            did_remote = true;
+            sync_imap.ImapConfig icfg = imap_opt.unwrap();
+            Result<sync_imap.SyncReport, MailError> res = sync_imap.sync_folder(self.alloc, &icfg, "INBOX", self.db, 50);
+            if (res.is_ok()) {
+                sync_imap.SyncReport rep = res.unwrap();
+                total_fetched += rep.fetched as u64;
+                total_updated += rep.updated as u64;
+                synced_accts += 1;
+            } else {
+                last_err = fmt.format(
+                    self.alloc,
+                    "IMAP sync error: {}",
+                    [fmt.s(mail.error_name(res.unwrap_err()))],
+                ) ?? "IMAP sync failed";
+            }
+        }
+
+        Option<sync_outbox.SmtpConfig> smtp_opt = settings_ui.build_smtp_config(&acct, self.config_dir, self.alloc);
+        if (smtp_opt.is_some()) {
+            sync_outbox.SmtpConfig scfg = smtp_opt.unwrap();
+            sync_outbox.DrainReport drep = sync_outbox.drain_outbox_for_account(self.alloc, &scfg, self.db, acct.id);
+            total_sent += drep.sent as u64;
+        }
+    }
+
+    reload(self);
+    if (!did_remote) {
+        self.status = "Mailbox refreshed (configure IMAP in Settings → Accounts to sync)";
+    } else if (last_err.len > 0 && synced_accts == 0) {
+        self.status = last_err;
+        self.account_cfg.feedback = last_err;
+        self.account_cfg.feedback_is_err = true;
+    } else if (total_sent > 0) {
+        self.status = fmt.format(
+            self.alloc,
+            "Synced {} account(s) ({} new) · sent {}",
+            [fmt.u(synced_accts), fmt.u(total_fetched), fmt.u(total_sent)],
+        ) ?? "Synced mailbox";
+        self.account_cfg.feedback = self.status;
+        self.account_cfg.feedback_is_err = false;
+    } else {
+        self.status = fmt.format(
+            self.alloc,
+            "Synced {} account(s) ({} new, {} updated)",
+            [fmt.u(synced_accts), fmt.u(total_fetched), fmt.u(total_updated)],
+        ) ?? "Synced mailbox";
+        self.account_cfg.feedback = self.status;
+        self.account_cfg.feedback_is_err = false;
+    }
+}
+
+void run_connection_test(mut VexMailView* self) {
+    if (!settings_ui.save_editing_account(&mut self.account_cfg, self.db, &mut self.accounts, self.config_dir, self.alloc)) {
+        return;
+    }
+
+    Option<Account> acct_opt = settings_ui.find_editing_account(&self.account_cfg, &self.accounts);
+    if (acct_opt.is_none()) {
+        self.account_cfg.feedback = "Add an account first to test connection.";
+        self.account_cfg.feedback_is_err = true;
+        return;
+    }
+    Account acct = acct_opt.unwrap();
+
+    mut string imap_msg = "IMAP: not configured";
+    mut bool any_err = false;
+    Option<sync_imap.ImapConfig> imap_opt = settings_ui.build_imap_config(&acct, self.config_dir, self.alloc);
+    if (imap_opt.is_some()) {
+        sync_imap.ImapConfig icfg = imap_opt.unwrap();
+        Result<string, MailError> r = sync_imap.test_connection(self.alloc, &icfg);
+        if (r.is_ok()) {
+            imap_msg = r.unwrap();
+        } else {
+            imap_msg = fmt.format(self.alloc, "IMAP failed ({})", [fmt.s(mail.error_name(r.unwrap_err()))]) ?? "IMAP failed";
+            any_err = true;
+        }
+    }
+
+    mut string smtp_msg = "SMTP: not configured";
+    Option<sync_outbox.SmtpConfig> smtp_opt = settings_ui.build_smtp_config(&acct, self.config_dir, self.alloc);
+    if (smtp_opt.is_some()) {
+        sync_outbox.SmtpConfig scfg = smtp_opt.unwrap();
+        Result<string, MailError> r = sync_outbox.test_connection(self.alloc, &scfg);
+        if (r.is_ok()) {
+            smtp_msg = r.unwrap();
+        } else {
+            smtp_msg = fmt.format(self.alloc, "SMTP failed ({})", [fmt.s(mail.error_name(r.unwrap_err()))]) ?? "SMTP failed";
+            any_err = true;
+        }
+    }
+
+    self.account_cfg.feedback = fmt.format(self.alloc, "{} · {}", [fmt.s(imap_msg), fmt.s(smtp_msg)]) ?? imap_msg;
+    self.account_cfg.feedback_is_err = any_err;
+    self.status = self.account_cfg.feedback;
+}
+
+pub void on_action(mut VexMailView* self, Action act, mut Cx* cx) {
+    _ = cx;
+    if (act.kind == ACT_TOGGLE_ACCOUNT_SWITCHER) {
+        if (self.sidebar_collapsed) {
+            self.sidebar_collapsed = false;
+            self.account_switcher_open = true;
+        } else {
+            self.account_switcher_open = !self.account_switcher_open;
+        }
+    } else if (act.kind == ACT_SELECT_ACCOUNT) {
+        self.active_account_id = act.data;
+        self.account_switcher_open = false;
+        self.composing = false;
+        self.show_settings = false;
+        validate_account_selection(self);
+        select_first_visible_msg(self);
+    } else if (act.kind == ACT_OPEN_ACCOUNTS_SETTINGS) {
+        self.account_switcher_open = false;
+        self.account_cfg.active_tab = settings_ui.TAB_ACCOUNT;
+        self.show_settings = true;
+        self.composing = false;
+    } else if (act.kind == ACT_SELECT_COMPOSE_ACCOUNT) {
+        self.compose_account_id = act.data;
+    } else if (act.kind == ACT_SELECT_NAV) {
+        self.active_nav = act.data as usize;
+        self.composing = false;
+        self.show_settings = false;
+        self.account_switcher_open = false;
+        select_first_visible_msg(self);
+    } else if (act.kind == ACT_SELECT_MSG) {
+        self.selected_email_id = act.data;
+        self.composing = false;
+        self.show_settings = false;
+        self.account_switcher_open = false;
+        mut Option<Email> to_save = none();
+        {
+            mut MailEntry[] items = self.entries.items_mut();
+            for (i in 0..items.len) {
+                if (items[i].email.id == act.data && items[i].email.unread) {
+                    items[i].email.unread = false;
+                    to_save = some(items[i].email);
+                    break;
+                }
+            }
+        }
+        if (to_save.is_some()) {
+            Email updated = to_save.unwrap();
+            _ = self.db.put_email(&updated);
+        }
+    } else if (act.kind == ACT_TOGGLE_COMPOSE) {
+        if (self.composing) {
+            mut u8[256] to_b = [];
+            mut u8[256] su_b = [];
+            sync_outbox.autosave_draft(
+                self.data_dir,
+                self.to_input.copy_text(&mut to_b),
+                self.subject_input.copy_text(&mut su_b),
+                self.composer.text(),
+                self.alloc,
+            );
+        } else {
+            validate_account_selection(self);
+        }
+        self.composing = !self.composing;
+        self.show_settings = false;
+        self.account_switcher_open = false;
+    } else if (act.kind == ACT_TOGGLE_SETTINGS) {
+        self.show_settings = !self.show_settings;
+        self.account_switcher_open = false;
+        if (self.show_settings) self.composing = false;
+    } else if (act.kind == ACT_SETTINGS_SAVE) {
+        _ = self.account_cfg.save(self.settings, self.config_dir, self.alloc);
+        self.status = self.account_cfg.feedback;
+    } else if (act.kind == ACT_SETTINGS_TEST) {
+        run_connection_test(self);
+    } else if (act.kind == ACT_SYNC_NOW) {
+        run_sync_and_outbox(self);
+    } else if (act.kind == ACT_RESCREEN) {
+        if (self.selected_email_id != 0) {
+            if (TriageWorker* w = self.triage_worker.as_ptr()) {
+                _ = w.enqueue(self.selected_email_id);
+                self.status = "Queued message for AI re-screening";
+            }
+        }
+    } else if (act.kind == ACT_TOGGLE_UNREAD_ONLY) {
+        self.unread_only = !self.unread_only;
+    } else if (act.kind == ACT_TOGGLE_STAR) {
+        if (self.selected_email_id != 0) {
+            update_selected_email(self, self.selected_email_id, true, false, "");
+            self.status = "Updated star";
+        }
+    } else if (act.kind == ACT_TOGGLE_READ) {
+        if (self.selected_email_id != 0) {
+            update_selected_email(self, self.selected_email_id, false, true, "");
+            self.status = "Updated read status";
+        }
+    } else if (act.kind == ACT_ARCHIVE) {
+        if (self.selected_email_id != 0) {
+            update_selected_email(self, self.selected_email_id, false, false, "Archive");
+            self.status = "Archived message";
+        }
+    } else if (act.kind == ACT_CONFIRM_CANCEL) {
+        self.confirm_delete_email_id = 0;
+        settings_ui.cancel_confirm(&mut self.account_cfg);
+    } else if (act.kind == ACT_CONFIRM_OK) {
+        if (self.confirm_delete_email_id != 0) {
+            u64 del_id = self.confirm_delete_email_id;
+            self.confirm_delete_email_id = 0;
+            _ = self.db.delete_email(del_id);
+            reload(self);
+            select_first_visible_msg(self);
+            self.status = "Deleted message permanently";
+        } else if (self.account_cfg.confirm_kind != settings_ui.CONFIRM_NONE) {
+            settings_ui.execute_confirmed_delete(
+                &mut self.account_cfg,
+                self.settings,
+                self.db,
+                &mut self.accounts,
+                self.alloc,
+            );
+            self.account_cfg.accounts_dirty = false;
+            validate_account_selection(self);
+            reload(self);
+            select_first_visible_msg(self);
+            self.status = self.account_cfg.feedback;
+        }
+    } else if (act.kind == ACT_TRASH) {
+        if (self.selected_email_id != 0) {
+            mut bool already_trash = false;
+            {
+                MailEntry[] items = self.entries.items();
+                for (i in 0..items.len) {
+                    if (items[i].email.id == self.selected_email_id) {
+                        already_trash = items[i].email.folder == "Trash";
+                        break;
+                    }
+                }
+            }
+            if (already_trash) {
+                self.confirm_delete_email_id = self.selected_email_id;
+            } else {
+                update_selected_email(self, self.selected_email_id, false, false, "Trash");
+                self.status = "Moved to Trash";
+            }
+        }
+    } else if (act.kind == ACT_REPLY) {
+        mut string reply_to = "";
+        mut string reply_subj = "";
+        mut u64 reply_acct = 0;
+        {
+            MailEntry[] items = self.entries.items();
+            for (i in 0..items.len) {
+                if (items[i].email.id == self.selected_email_id) {
+                    reply_to = items[i].email.from_addr;
+                    reply_subj = items[i].email.subject;
+                    reply_acct = items[i].email.account_id;
+                    break;
+                }
+            }
+        }
+        if (reply_to.len > 0) {
+            if (reply_acct != 0) {
+                self.compose_account_id = reply_acct;
+            }
+            validate_account_selection(self);
+            self.to_input.set_text(reply_to);
+            mut u8[256] subj_buf = [];
+            string re_subj = fmt.bufprint(&mut subj_buf, "Re: {}", [fmt.s(reply_subj)]);
+            self.subject_input.set_text(re_subj);
+            self.composer.set_text("");
+            self.composing = true;
+        }
+    } else if (act.kind == ACT_REFRESH) {
+        run_sync_and_outbox(self);
+    } else if (act.kind == ACT_SEND) {
+        mut u8[256] to_buf = [];
+        mut u8[256] subj_buf = [];
+        mut u64 send_acct_id = self.compose_account_id;
+        if (send_acct_id == 0 && self.accounts.len() > 0) {
+            send_acct_id = self.accounts.items()[0].id;
+        }
+        if (send_acct_id == 0) send_acct_id = 1;
+
+        OutboxItem item = OutboxItem {
+            id: self.next_outbox_id,
+            account_id: send_acct_id,
+            to_addr: self.to_input.copy_text(&mut to_buf),
+            cc_addr: "",
+            subject: self.subject_input.copy_text(&mut subj_buf),
+            body_text: self.composer.text(),
+            created_at: time.unix_time().as_secs() as i64,
+            attempts: 0,
+            last_error: "",
+        };
+        _ = self.db.put_outbox(&item);
+        self.next_outbox_id += 1;
+        self.composing = false;
+        self.to_input.set_text("");
+        self.subject_input.set_text("");
+        self.composer.set_text("");
+        sync_outbox.clear_draft(self.data_dir, self.alloc);
+
+        Option<Account> acct_opt = find_account(self, send_acct_id);
+        mut Option<sync_outbox.SmtpConfig> smtp_opt = none();
+        if (acct_opt.is_some()) {
+            Account acct = acct_opt.unwrap();
+            smtp_opt = settings_ui.build_smtp_config(&acct, self.config_dir, self.alloc);
+        }
+        if (smtp_opt.is_some()) {
+            sync_outbox.SmtpConfig scfg = smtp_opt.unwrap();
+            sync_outbox.DrainReport drep = sync_outbox.drain_outbox_for_account(self.alloc, &scfg, self.db, send_acct_id);
+            reload(self);
+            if (drep.sent > 0) {
+                self.status = "Message sent via SMTP";
+            } else {
+                self.status = "SMTP failed; message kept in Outbox for retry";
+            }
+        } else {
+            reload(self);
+            self.status = "Message queued in Outbox (configure SMTP in Settings → Accounts)";
+        }
+    } else if (act.kind == ACT_MOVE_BUCKET) {
+        string target = bucket_name_for_code(act.data);
+        if (self.selected_email_id != 0) {
+            UserOverride ov = UserOverride {
+                email_id: self.selected_email_id,
+                bucket_name: target,
+                updated_at: time.unix_time().as_secs() as i64,
+            };
+            _ = self.db.put_override(&ov);
+            reload(self);
+            self.status = "Moved message (override saved)";
+        }
+    } else if (act.kind == ACT_CLEAR_OVERRIDE) {
+        if (self.selected_email_id != 0) {
+            _ = self.db.delete_override(self.selected_email_id);
+            reload(self);
+            self.status = "Restored AI bucket classification";
+        }
+    }
+}

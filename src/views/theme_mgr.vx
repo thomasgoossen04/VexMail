@@ -1,0 +1,149 @@
+module views.theme_mgr;
+
+import std.core.*;
+import std.io;
+import std.os;
+import std.process;
+import std.process.Command;
+import std.process.Output;
+import std.string as str;
+import ui.theme.Theme;
+import uic.theme;
+
+pub struct ThemePresetInfo {
+    pub string id;
+    pub string label;
+}
+
+/// All 8 built-in `uic.theme` presets.
+pub ThemePresetInfo[8] all_presets() {
+    return [
+        ThemePresetInfo { id: "geist", label: "Geist" },
+        ThemePresetInfo { id: "vex_docs", label: "Vex Docs" },
+        ThemePresetInfo { id: "catppuccin", label: "Catppuccin" },
+        ThemePresetInfo { id: "tokyo_night", label: "Tokyo Night" },
+        ThemePresetInfo { id: "nord", label: "Nord" },
+        ThemePresetInfo { id: "dracula", label: "Dracula" },
+        ThemePresetInfo { id: "rose_pine", label: "Rose Pine" },
+        ThemePresetInfo { id: "gruvbox", label: "Gruvbox" },
+    ];
+}
+
+pub usize mode_to_idx(string mode) {
+    if (str.eq_ignore_ascii_case(mode, "light")) return 1;
+    if (str.eq_ignore_ascii_case(mode, "dark")) return 2;
+    return 0; // system
+}
+
+pub string idx_to_mode(usize idx) {
+    if (idx == 1) return "light";
+    if (idx == 2) return "dark";
+    return "system";
+}
+
+pub usize preset_to_idx(string preset) {
+    ThemePresetInfo[8] all = all_presets();
+    for (i, p in all) {
+        if (str.eq_ignore_ascii_case(preset, p.id)) return i;
+    }
+    return 0;
+}
+
+pub string idx_to_preset(usize idx) {
+    ThemePresetInfo[8] all = all_presets();
+    if (idx < all.len) return all[idx].id;
+    return "geist";
+}
+
+/// Probes OS dark-mode preference once (defaults to dark if unknown).
+pub bool detect_system_dark() {
+    Option<string> gtk = os.env("GTK_THEME");
+    if (gtk.is_some()) {
+        string g = gtk.unwrap();
+        if (str.contains(g, "dark") || str.contains(g, "Dark")) return true;
+        if (str.contains(g, "light") || str.contains(g, "Light")) return false;
+    }
+
+    // Try GNOME/freedesktop color-scheme on Linux
+    {
+        mut Command cmd = process.command(ctx.allocator, "gsettings");
+        defer cmd.destroy();
+        _ = cmd.args(["get", "org.gnome.desktop.interface", "color-scheme"]);
+        Result<Output, io.IoError> gset = cmd.output(ctx.allocator);
+        if (gset.is_ok()) {
+            mut Output out = gset.unwrap();
+            defer out.destroy(ctx.allocator);
+            string s = out.stdout_str();
+            if (str.contains(s, "prefer-light") || str.contains(s, "'default'")) {
+                return false;
+            }
+            if (str.contains(s, "prefer-dark")) {
+                return true;
+            }
+        }
+    }
+
+    // Try macOS AppleInterfaceStyle
+    {
+        mut Command cmd = process.command(ctx.allocator, "defaults");
+        defer cmd.destroy();
+        _ = cmd.args(["read", "-g", "AppleInterfaceStyle"]);
+        Result<Output, io.IoError> mac = cmd.output(ctx.allocator);
+        if (mac.is_ok()) {
+            mut Output out = mac.unwrap();
+            defer out.destroy(ctx.allocator);
+            if (out.status.success() && str.contains(out.stdout_str(), "Dark")) {
+                return true;
+            }
+        }
+    }
+
+    return true;
+}
+
+/// Resolves a `ui.theme.Theme` from `(mode, preset, system_dark)`.
+/// For dark-only palettes in light mode, combines `geist_light()` surfaces with the palette's accent colors.
+pub Theme resolve_theme(string mode, string preset, bool system_dark) {
+    mut bool is_dark = system_dark;
+    if (str.eq_ignore_ascii_case(mode, "dark")) is_dark = true;
+    else if (str.eq_ignore_ascii_case(mode, "light")) is_dark = false;
+
+    if (str.eq_ignore_ascii_case(preset, "vex_docs")) {
+        if (is_dark) return theme.vex_docs_dark();
+        return theme.vex_docs_light();
+    }
+    if (str.eq_ignore_ascii_case(preset, "catppuccin")) {
+        Theme p = theme.catppuccin_mocha();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+    if (str.eq_ignore_ascii_case(preset, "tokyo_night")) {
+        Theme p = theme.tokyo_night();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+    if (str.eq_ignore_ascii_case(preset, "nord")) {
+        Theme p = theme.nord();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+    if (str.eq_ignore_ascii_case(preset, "dracula")) {
+        Theme p = theme.dracula();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+    if (str.eq_ignore_ascii_case(preset, "rose_pine")) {
+        Theme p = theme.rose_pine();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+    if (str.eq_ignore_ascii_case(preset, "gruvbox")) {
+        Theme p = theme.gruvbox_dark();
+        if (is_dark) return p;
+        return theme.geist_light().with_accent(p.accent);
+    }
+
+    // Default: geist
+    if (is_dark) return theme.geist_dark();
+    return theme.geist_light();
+}

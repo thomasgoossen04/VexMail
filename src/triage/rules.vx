@@ -1,0 +1,208 @@
+module triage.rules;
+
+import model;
+import model.AiScore;
+import model.AppSettings;
+import model.BucketRule;
+import model.ScoreState;
+import model.UserOverride;
+import std.core.*;
+import std.string as str;
+
+pub enum MatchSource {
+    ManualOverride,
+    Allowlist,
+    Blocklist,
+    AiRule,
+    Pending,
+    Failed,
+}
+
+pub struct TriageDecision {
+    pub string bucket;
+    pub MatchSource source;
+}
+
+/// Extracts the 4 configurable `BucketRule`s from `AppSettings`.
+pub BucketRule[4] rules_from_settings(AppSettings* s) {
+    mut string n0 = s.bucket_focus_name;
+    if (n0.len == 0) n0 = "Focus";
+    mut string n1 = s.bucket_feed_name;
+    if (n1.len == 0) n1 = "Feed";
+    mut string n2 = s.bucket_screener_name;
+    if (n2.len == 0) n2 = "Screener";
+    mut string n3 = s.bucket_junk_name;
+    if (n3.len == 0) n3 = "Junk";
+
+    return [
+        BucketRule {
+            name: n0,
+            spam_min: s.bucket_focus_spam_min,
+            spam_max: s.bucket_focus_spam_max,
+            imp_min: s.bucket_focus_imp_min,
+            imp_max: s.bucket_focus_imp_max,
+        },
+        BucketRule {
+            name: n1,
+            spam_min: s.bucket_feed_spam_min,
+            spam_max: s.bucket_feed_spam_max,
+            imp_min: s.bucket_feed_imp_min,
+            imp_max: s.bucket_feed_imp_max,
+        },
+        BucketRule {
+            name: n2,
+            spam_min: s.bucket_screener_spam_min,
+            spam_max: s.bucket_screener_spam_max,
+            imp_min: s.bucket_screener_imp_min,
+            imp_max: s.bucket_screener_imp_max,
+        },
+        BucketRule {
+            name: n3,
+            spam_min: s.bucket_junk_spam_min,
+            spam_max: s.bucket_junk_spam_max,
+            imp_min: s.bucket_junk_imp_min,
+            imp_max: s.bucket_junk_imp_max,
+        },
+    ];
+}
+
+/// Checks whether `sender_addr` matches any comma/newline-separated entry in `list_csv`.
+/// Supports exact email (`alice@example.com`), `@domain.com`, or bare domain (`example.com`).
+pub bool sender_matches_list(string sender_addr, string list_csv) {
+    string addr = str.trim(sender_addr);
+    if (addr.len == 0 || list_csv.len == 0) return false;
+
+    mut string domain = "";
+    Option<str.Pair> at_split = str.split_once(addr, "@");
+    if (at_split.is_some()) {
+        domain = at_split.unwrap().second;
+    }
+
+    mut str.SplitIter it = str.split(list_csv, ",");
+    while (true) {
+        Option<string> tok_opt = it.next();
+        if (tok_opt.is_none()) break;
+        string raw_entry = str.trim(tok_opt.unwrap());
+        if (raw_entry.len == 0) continue;
+
+        if (str.eq_ignore_ascii_case(addr, raw_entry)) {
+            return true;
+        }
+        if (domain.len > 0) {
+            Option<string> at_dom = str.strip_prefix(raw_entry, "@");
+            if (at_dom.is_some()) {
+                if (str.eq_ignore_ascii_case(domain, at_dom.unwrap())) {
+                    return true;
+                }
+            } else if (!str.contains(raw_entry, "@")) {
+                if (str.eq_ignore_ascii_case(domain, raw_entry)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Evaluates an email's smart inbox bucket in strict priority order:
+/// 1. User manual override (`UserOverride`)
+/// 2. Sender allowlist (VIP -> bucket 0, default `"Focus"`)
+/// 3. Sender blocklist (-> bucket 3, default `"Junk"`)
+/// 4. Scored AI rules evaluated top-to-bottom (`rules[0..4]`)
+/// 5. Pending / Failed -> bucket 2 (default `"Screener"`).
+pub TriageDecision classify(
+    BucketRule[] rules,
+    string allowlist_csv,
+    string blocklist_csv,
+    string from_addr,
+    AiScore* score,
+    Option<UserOverride> override_opt,
+) {
+    string focus_name = rules[0].name;
+    string screener_name = rules[2].name;
+    string junk_name = rules[3].name;
+
+    if (override_opt.is_some()) {
+        return TriageDecision {
+            bucket: override_opt.unwrap().bucket_name,
+            source: MatchSource.ManualOverride,
+        };
+    }
+
+    if (sender_matches_list(from_addr, allowlist_csv)) {
+        return TriageDecision {
+            bucket: focus_name,
+            source: MatchSource.Allowlist,
+        };
+    }
+
+    if (sender_matches_list(from_addr, blocklist_csv)) {
+        return TriageDecision {
+            bucket: junk_name,
+            source: MatchSource.Blocklist,
+        };
+    }
+
+    match (score.state) {
+        ScoreState.Pending => {
+            return TriageDecision { bucket: screener_name, source: MatchSource.Pending };
+        }
+        ScoreState.Failed => {
+            return TriageDecision { bucket: screener_name, source: MatchSource.Failed };
+        }
+        ScoreState.Scored => {}
+    }
+
+    for (r in rules) {
+        if (
+            score.spam_pct >= r.spam_min && score.spam_pct <= r.spam_max &&
+            score.importance_pct >= r.imp_min && score.importance_pct <= r.imp_max
+        ) {
+            return TriageDecision { bucket: r.name, source: MatchSource.AiRule };
+        }
+    }
+
+    return TriageDecision { bucket: screener_name, source: MatchSource.AiRule };
+}
+
+test "triage rules priority: override > allowlist > blocklist > ai rules" {
+    AppSettings s = model.default_settings();
+    BucketRule[4] rules = rules_from_settings(&s);
+
+    AiScore spammy = AiScore {
+        email_id: 1,
+        spam_pct: 95,
+        importance_pct: 5,
+        reason: "Looks like spam",
+        state: ScoreState.Scored,
+    };
+
+    // Without rules: Junk
+    TriageDecision d0 = classify(rules, "", "", "vip@company.com", &spammy, none<UserOverride>());
+    assert_eq(d0.bucket, "Junk");
+
+    // Allowlist bypasses AI score (domain match)
+    TriageDecision d1 = classify(rules, "@company.com", "", "vip@company.com", &spammy, none<UserOverride>());
+    assert_eq(d1.bucket, "Focus");
+
+    // Blocklist sends even clean email to Junk
+    AiScore clean = AiScore {
+        email_id: 2,
+        spam_pct: 2,
+        importance_pct: 90,
+        reason: "Clean",
+        state: ScoreState.Scored,
+    };
+    TriageDecision d2 = classify(rules, "", "spammer@bad.org, noise.biz", "promo@noise.biz", &clean, none<UserOverride>());
+    assert_eq(d2.bucket, "Junk");
+
+    // Manual override beats everything (even blocklist)
+    UserOverride ov = UserOverride { email_id: 2, bucket_name: "Feed", updated_at: 100 };
+    TriageDecision d3 = classify(rules, "", "noise.biz", "promo@noise.biz", &clean, some(ov));
+    assert_eq(d3.bucket, "Feed");
+
+    // Failed score routes to Screener, never Junk
+    AiScore failed = AiScore { email_id: 3, spam_pct: 100, importance_pct: 0, reason: "timeout", state: ScoreState.Failed };
+    TriageDecision d4 = classify(rules, "", "", "someone@example.com", &failed, none<UserOverride>());
+    assert_eq(d4.bucket, "Screener");
+}

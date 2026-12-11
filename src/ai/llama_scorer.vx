@@ -1,0 +1,187 @@
+module ai.llama_scorer;
+
+@cpp_import("ai_bridge.hpp") as bridge;
+
+import ai.scorer;
+import ai.scorer.AiError;
+import ai.scorer.MailScorer;
+import ai.scorer.ScoreInput;
+import ai.scorer.ScoreOutput;
+import std.bytes;
+import std.core.*;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string as str;
+
+pub i32 COMPUTE_CPU = 0;
+pub i32 COMPUTE_EFFICIENCY = 1;
+pub i32 COMPUTE_PERFORMANCE = 2;
+
+/// Maps a settings string (`"cpu"`, `"efficiency"`, `"performance"`) to a bridge compute mode code.
+pub i32 compute_mode_from_str(string s) {
+    if (str.eq_ignore_ascii_case(s, "efficiency")) return COMPUTE_EFFICIENCY;
+    if (str.eq_ignore_ascii_case(s, "performance")) return COMPUTE_PERFORMANCE;
+    return COMPUTE_CPU;
+}
+
+/// Embedded `llama.cpp` email triage backend bridged via `@cpp_import("ai_bridge.hpp")`.
+pub struct LlamaScorer : MailScorer {
+    mut bridge.vexmail.ai.Engine* engine;
+    pub string model_path;
+    pub u32 n_ctx;
+    pub u32 n_threads;
+    pub int n_gpu_layers;
+    pub i32 compute_mode;
+}
+
+string cstr_to_string(u8? raw, mut Allocator alloc) {
+    if (u8* p = raw) {
+        u8[] scan = @slice(p, 16384);
+        mut usize n = 0;
+        while (n < scan.len && scan[n] != 0) {
+            n += 1;
+        }
+        if (n == 0) return "";
+        mut u8[] buf = mem.alloc_slice<u8>(alloc, n).expect("oom");
+        _ = bytes.copy(buf, scan[0..n]);
+        return str.from_bytes(buf);
+    }
+    return "";
+}
+
+string cstr_view(u8? raw) {
+    if (u8* p = raw) {
+        u8[] scan = @slice(p, 16384);
+        mut usize n = 0;
+        while (n < scan.len && scan[n] != 0) {
+            n += 1;
+        }
+        if (n == 0) return "";
+        return str.from_bytes(scan[0..n]);
+    }
+    return "";
+}
+
+mut u8[] alloc_cstr(mut Allocator alloc, string s) {
+    mut u8[] buf = mem.alloc_slice<u8>(alloc, s.len + 1).expect("oom");
+    if (s.len > 0) {
+        _ = bytes.copy(buf[0..s.len], str.as_bytes(s));
+    }
+    buf[s.len] = 0;
+    return buf;
+}
+
+/// Returns the detected hardware device name that will be used for `compute_mode`.
+pub string describe_device_for_mode(i32 compute_mode, mut Allocator alloc) {
+    mut bridge.vexmail.ai.Engine* eng = bridge.vexmail.ai.Engine.new();
+    defer eng.delete();
+    return cstr_to_string(eng.describe_mode_device(compute_mode), alloc);
+}
+
+/// Allocates a new `LlamaScorer` with an unloaded C++ `vexmail::ai::Engine`.
+pub LlamaScorer create(u32 n_ctx, u32 n_threads, int n_gpu_layers, i32 compute_mode) {
+    return LlamaScorer {
+        engine: bridge.vexmail.ai.Engine.new(),
+        model_path: "",
+        n_ctx: n_ctx,
+        n_threads: n_threads,
+        n_gpu_layers: n_gpu_layers,
+        compute_mode: compute_mode,
+    };
+}
+
+/// Frees the underlying C++ `vexmail::ai::Engine` and any loaded GGUF model.
+pub void destroy(mut LlamaScorer* self) {
+    self.engine.delete();
+}
+
+/// Loads (or hot-reloads) a GGUF model from `gguf_path`.
+pub bool load_model(mut LlamaScorer* self, string gguf_path, mut Allocator alloc) {
+    if (gguf_path.len == 0) {
+        self.engine.unload();
+        self.model_path = "";
+        return false;
+    }
+    mut u8[] path_z = alloc_cstr(alloc, gguf_path);
+    defer mem.free_slice(alloc, path_z);
+
+    bridge.vexmail.ai.EngineConfig cfg = bridge.vexmail.ai.EngineConfig {
+        n_ctx: self.n_ctx,
+        n_threads: self.n_threads as i32,
+        n_gpu_layers: self.n_gpu_layers as i32,
+        compute_mode: self.compute_mode,
+    };
+    bool ok_load = self.engine.load_model(&path_z[0], cfg);
+    if (ok_load) {
+        self.model_path = gguf_path;
+    } else {
+        self.model_path = "";
+    }
+    return ok_load;
+}
+
+/// Unloads the active GGUF model to release memory.
+pub void unload(mut LlamaScorer* self) {
+    self.engine.unload();
+    self.model_path = "";
+}
+
+pub bool is_ready(LlamaScorer* self) {
+    return self.engine.is_loaded();
+}
+
+pub string active_device(LlamaScorer* self) {
+    return cstr_view(self.engine.active_device());
+}
+
+pub string last_error(LlamaScorer* self) {
+    return cstr_view(self.engine.last_error());
+}
+
+/// Scores an email using GBNF grammar-constrained JSON inference on the loaded GGUF model.
+pub Result<ScoreOutput, AiError> score(mut LlamaScorer* self, ScoreInput* input, mut Allocator alloc) {
+    if (!self.engine.is_loaded()) {
+        return err(AiError.NotReady);
+    }
+    string user_prompt = scorer.build_user_prompt(alloc, input);
+    mut u8[] sys_z = alloc_cstr(alloc, scorer.SYSTEM_PROMPT);
+    defer mem.free_slice(alloc, sys_z);
+    mut u8[] usr_z = alloc_cstr(alloc, user_prompt);
+    defer mem.free_slice(alloc, usr_z);
+
+    u8? raw = self.engine.score_json(&sys_z[0], &usr_z[0], 128);
+    string raw_json = cstr_to_string(raw, alloc);
+    if (raw_json.len == 0) {
+        return err(AiError.InvalidResponse);
+    }
+    return scorer.parse_score_json(alloc, raw_json);
+}
+
+test "LlamaScorer reports NotReady before model load and rejects missing GGUF cleanly" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut LlamaScorer ls = create(2048, 2, 0, COMPUTE_CPU);
+    defer ls.destroy();
+
+    assert(!ls.is_ready());
+    string cpu_dev = describe_device_for_mode(COMPUTE_CPU, &mut arena);
+    assert_eq(cpu_dev, "CPU");
+
+    ScoreInput sample = ScoreInput {
+        from_addr: "alice@example.com",
+        from_name: "Alice",
+        subject: "Quick question",
+        auth_results: "spf=pass",
+        body_excerpt: "Can we meet tomorrow?",
+    };
+    Result<ScoreOutput, AiError> r = ls.score(&sample, &mut arena);
+    assert(r.is_err());
+
+    bool loaded = ls.load_model("/nonexistent/path/model.gguf", &mut arena);
+    assert(!loaded);
+    assert(!ls.is_ready());
+}

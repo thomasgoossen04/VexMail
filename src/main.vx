@@ -1,0 +1,266 @@
+module main;
+
+import std.cli;
+import std.cli.Matches;
+import std.cli.Parser;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.kv;
+import std.log;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import store.db;
+import store.db.MailDb;
+import store.settings;
+import store.settings.AppPaths;
+import store.settings.SettingsStore;
+import ui;
+import ui.AppConfig;
+import ui.store as ui_store;
+import ui.theme.Theme;
+import views.shell;
+import views.shell.VexMailView;
+import views.theme_mgr;
+import webmail.server;
+
+string APP_ID = "vexmail";
+string APP_NAME = "VexMail";
+
+int run_auth_subcommand(
+    Matches* matches,
+    mut SettingsStore* st,
+    mut Allocator alloc,
+) {
+    Option<string> action_opt = matches.positional(0);
+    if (action_opt.is_none() || action_opt.unwrap() != "set-password") {
+        io.eprintln("Usage: vexmail auth set-password [password]");
+        return 2;
+    }
+
+    mut string password = "";
+    mut u8[256] line_buf = [];
+    Option<string> arg_pw = matches.positional(1);
+    if (arg_pw.is_some()) {
+        password = arg_pw.unwrap();
+    } else {
+        io.print("Enter new webmail password (min 8 chars): ");
+        io.flush_stdout();
+        Option<string> line_opt = io.read_stdin_line(&mut line_buf) catch {
+            io.eprintln("Failed to read password from stdin.");
+            return 1;
+        };
+        if (line_opt.is_some()) {
+            password = str.trim(line_opt.unwrap());
+        }
+    }
+
+    if (password.len < settings.MIN_PASSWORD_LEN) {
+        io.eprintln("Error: password must be at least 8 characters.");
+        return 2;
+    }
+
+    string hashed = settings.hash_password(alloc, password) catch {
+        io.eprintln("Error: failed to hash password.");
+        return 1;
+    };
+    st.value.web_password_hash = hashed;
+    settings.ensure_session_secret(st, alloc) catch {
+        io.eprintln("Error: failed to save settings.");
+        return 1;
+    };
+    st.save(alloc) catch {
+        io.eprintln("Error: failed to write settings.toml.");
+        return 1;
+    };
+
+    io.println("Webmail password updated (hash saved to settings.toml).");
+    return 0;
+}
+
+string join_path(string dir, string file, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, dir, file).expect("join path");
+    return sb.finish();
+}
+
+int main() {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator boot_arena = ArenaAllocator { child: &mut heap };
+    defer boot_arena.destroy();
+
+    mut Parser parser = cli.create(&mut boot_arena, APP_ID, "Privacy-first dual-mode email client with local AI triage");
+    defer parser.destroy();
+    _ = parser.flag('w', "web", "Run as an authenticated Web SSR server").unwrap();
+    _ = parser.option('p', "port", "PORT", "", "HTTP port for --web mode (default: 7425)").unwrap();
+    _ = parser.option('b', "bind", "HOST", "", "Bind address for --web mode (default: 127.0.0.1)").unwrap();
+    _ = parser.option('c', "config", "PATH", "", "Custom path to settings.toml").unwrap();
+    _ = parser.subcommand("auth", "Manage webmail authentication (e.g. `auth set-password`)").unwrap();
+    _ = parser.positional("action", false, "Subcommand action (set-password)").unwrap();
+    _ = parser.positional("value", false, "Optional password argument").unwrap();
+
+    string[] raw_args = os.args();
+    string[] mut cli_args = raw_args;
+    if (raw_args.len > 1) {
+        cli_args = raw_args[1..raw_args.len];
+    } else {
+        cli_args = raw_args[0..0];
+    }
+
+    mut Matches matches = parser.parse(cli_args) catch (e) {
+        _ = e;
+        io.eprintln("Invalid command-line arguments. Use --help for usage.");
+        return 2;
+    };
+    defer matches.destroy();
+
+    if (matches.help_requested()) {
+        string help_text = parser.format_help(&mut boot_arena).unwrap();
+        io.print(help_text);
+        return 0;
+    }
+
+    bool is_web = matches.has("web");
+    Option<string> subcmd = matches.subcommand();
+    bool is_auth_cmd = subcmd.is_some() && subcmd.unwrap() == "auth";
+
+    // 1. Resolve application directories and wire ui.store onto the same data directory.
+    AppPaths dirs = settings.resolve_paths(APP_ID, &mut boot_arena) catch {
+        io.eprintln("Failed to resolve application directories.");
+        return 1;
+    };
+    ui_store.set_app_id(APP_ID);
+    ui_store.set_data_dir(dirs.data);
+
+    // 2. File log sink under <logs>/vexmail.log.
+    string log_path = join_path(dirs.logs, "vexmail.log", &mut boot_arena);
+    mut Option<log.FileSink> log_sink_opt = none();
+    Result<log.FileSink, io.IoError> sink_res = log.open_file(log_path, true);
+    if (sink_res.is_ok()) {
+        log_sink_opt = some(sink_res.unwrap());
+    }
+    defer {
+        if (log_sink_opt.is_some()) {
+            mut log.FileSink s = log_sink_opt.unwrap();
+            s.close();
+        }
+    }
+
+    // 3. Single-instance lockfile in desktop mode.
+    mut Option<fs.File> lock_file_opt = none();
+    if (!is_web && !is_auth_cmd) {
+        string lock_path = join_path(dirs.data, "vexmail.lock", &mut boot_arena);
+        Result<fs.File, io.IoError> lf_res = fs.open(lock_path, fs.Mode.CreateReadWrite);
+        if (lf_res.is_ok()) {
+            mut fs.File lf = lf_res.unwrap();
+            bool acquired = lf.try_lock_exclusive() ?? true;
+            if (!acquired) {
+                lf.close();
+                io.println("VexMail is already running.");
+                return 0;
+            }
+            lock_file_opt = some(lf);
+        }
+    }
+    defer {
+        if (lock_file_opt.is_some()) {
+            mut fs.File lf = lock_file_opt.unwrap();
+            _ = lf.unlock();
+            lf.close();
+        }
+    }
+
+    // 4. Resolve settings.toml path (custom --config or standard config dir).
+    mut string cfg_path = "";
+    Option<string> custom_cfg = matches.get("config");
+    if (custom_cfg.is_some() && custom_cfg.unwrap().len > 0) {
+        cfg_path = custom_cfg.unwrap();
+    }
+    if (cfg_path.len == 0) {
+        cfg_path = settings.default_settings_path(dirs.config, &mut boot_arena) catch {
+            io.eprintln("Failed to resolve settings path.");
+            return 1;
+        };
+    }
+
+    mut SettingsStore st = settings.load(cfg_path, &mut boot_arena) catch {
+        io.eprintln("Failed to load settings.toml.");
+        return 1;
+    };
+
+    // 5. Handle `vexmail auth set-password` and exit.
+    if (is_auth_cmd) {
+        return run_auth_subcommand(&matches, &mut st, &mut boot_arena);
+    }
+
+    // 6. Open local web.table database (`<data>/vexmail.kv`).
+    string kv_path = join_path(dirs.data, "vexmail.kv", &mut boot_arena);
+    mut MailDb mail_db = db.open(&mut heap, kv_path) catch (e) {
+        mut u8[256] err_buf = [];
+        io.eprintln(fmt.bufprint(
+            &mut err_buf,
+            "Failed to open VexMail database at {}: {}",
+            [fmt.s(kv_path), fmt.s(kv.error_name(e))],
+        ));
+        return 1;
+    };
+    defer mail_db.close();
+
+    // 7. Shared UI view for both Desktop and Web SSR modes.
+    mut ArenaAllocator view_arena = ArenaAllocator { child: &mut heap };
+    defer view_arena.destroy();
+    mut VexMailView view = shell.create(&mut view_arena, &mut mail_db, &mut st, dirs.config, dirs.data, is_web);
+    defer view.destroy();
+
+    if (is_web) {
+        _ = settings.ensure_session_secret(&mut st, &mut boot_arena);
+
+        mut u16 port = st.value.web_port;
+        Option<string> port_opt = matches.get("port");
+        if (port_opt.is_some() && port_opt.unwrap().len > 0) {
+            u64 parsed = str.parse_u64(port_opt.unwrap(), 10) catch {
+                io.eprintln("Invalid --port value.");
+                return 2;
+            };
+            if (parsed == 0 || parsed > 65535) {
+                io.eprintln("Port must be between 1 and 65535.");
+                return 2;
+            }
+            port = parsed as u16;
+        }
+
+        mut string bind_host = st.value.web_bind;
+        Option<string> bind_opt = matches.get("bind");
+        if (bind_opt.is_some() && bind_opt.unwrap().len > 0) {
+            bind_host = bind_opt.unwrap();
+        }
+
+        Theme theme = theme_mgr.resolve_theme(st.value.theme, st.value.theme_preset, view.system_dark);
+        mut server.ServerState srv = server.create(&mut heap, &mut st, &mut view, theme);
+        defer srv.destroy();
+
+        server.serve(&mut srv, bind_host, port) catch (e) {
+            mut u8[128] err_buf = [];
+            io.eprintln(fmt.bufprint(&mut err_buf, "Web server error: {}", [fmt.s(io.error_name(e))]));
+            return 1;
+        };
+        return 0;
+    }
+
+    // 8. Desktop mode: native GPU app via ui.run.
+    log.info("Starting VexMail Desktop UI");
+    mut AppConfig ui_cfg = AppConfig.default(APP_NAME);
+    ui_cfg.storage_id = APP_ID;
+    ui_cfg.theme = some(theme_mgr.resolve_theme(st.value.theme, st.value.theme_preset, view.system_dark));
+    ui.run(&mut view, ui_cfg) catch {
+        io.eprintln("Failed to start desktop UI.");
+        return 1;
+    };
+    return 0;
+}

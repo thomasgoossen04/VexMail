@@ -1,0 +1,48 @@
+[package]
+name = "VexMail"
+version = "0.1.0"
+vex_packages = ["app", "mail", "web"]
+
+[dependencies]
+
+[cpp]
+std = "c++20"
+include_dirs = ["native/ai_bridge"]
+lib_dirs = ["native/build", "native/build/Release"]
+libs = ["ai_bridge"]
+
+[[pre_build]]
+name = "Build llama.cpp bridge"
+os = "linux"
+script = "scripts/build_native.sh"
+outputs = ["native/build/libai_bridge.so"]
+
+[[pre_build]]
+name = "Build llama.cpp bridge"
+os = "macos"
+script = "scripts/build_native.sh"
+outputs = ["native/build/libai_bridge.dylib"]
+
+[[pre_build]]
+name = "Build llama.cpp bridge"
+os = "windows"
+script = "scripts/build_native.ps1"
+outputs = ["native/build/Release/ai_bridge.dll"]
+
+[[runtime_libs]]
+name = "libai_bridge.so"
+os = "linux"
+search = ["native/build"]
+required = true
+
+[[runtime_libs]]
+name = "libai_bridge.dylib"
+os = "macos"
+search = ["native/build"]
+required = true
+
+[[runtime_libs]]
+name = "ai_bridge.dll"
+os = "windows"
+search = ["native/build/Release", "native/build"]
+required = true

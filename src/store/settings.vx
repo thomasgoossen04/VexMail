@@ -1,0 +1,579 @@
+module store.settings;
+
+import mail;
+import model;
+import model.AppSettings;
+import std.bytes;
+import std.core.*;
+import std.crypto;
+import std.crypto.aead;
+import std.crypto.hmac;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.testing;
+import std.toml;
+
+pub enum PasswordError {
+    TooShort,
+    EntropyFailed,
+    OutOfMemory,
+}
+
+pub enum SettingsError {
+    Io { io.IoError error },
+    Parse,
+    Crypto,
+    OutOfMemory,
+}
+
+/// Resolved per-OS application directories (`config`, `data`, `logs`).
+pub struct AppPaths {
+    pub string config;
+    pub string data;
+    pub string logs;
+}
+
+/// Typed TOML-backed settings store for `AppSettings`.
+pub struct SettingsStore {
+    pub string path;
+    pub AppSettings value;
+}
+
+/// Minimum password length enforced for webmail login.
+pub usize MIN_PASSWORD_LEN = 8;
+
+/// Default PBKDF2-HMAC-SHA256 iteration count (RFC 8018).
+pub u32 DEFAULT_PBKDF2_ITERATIONS = 100_000;
+
+string join2(mut Allocator alloc, string a, string b) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, a, b).expect("path join");
+    return sb.finish();
+}
+
+/// Resolves per-OS XDG/standard application directories for `app_id`.
+pub Result<AppPaths, io.IoError> resolve_paths(string app_id, mut Allocator alloc) {
+    string home = os.home_dir() ?? fs.temp_dir();
+
+    mut string config_base = os.env("XDG_CONFIG_HOME") ?? "";
+    if (config_base.len == 0) {
+        config_base = join2(alloc, home, ".config");
+    }
+    mut string data_base = os.env("XDG_DATA_HOME") ?? "";
+    if (data_base.len == 0) {
+        data_base = join2(alloc, home, ".local/share");
+    }
+
+    string config_dir = join2(alloc, config_base, app_id);
+    string data_dir = join2(alloc, data_base, app_id);
+    string logs_dir = join2(alloc, data_dir, "logs");
+
+    try fs.make_dir_all(config_dir);
+    try fs.make_dir_all(data_dir);
+    try fs.make_dir_all(logs_dir);
+
+    return ok(AppPaths {
+        config: config_dir,
+        data: data_dir,
+        logs: logs_dir,
+    });
+}
+
+/// Resolves `<config_dir>/settings.toml` into an allocated path string.
+pub Result<string, io.IoError> default_settings_path(string config_dir, mut Allocator alloc) {
+    return ok(join2(alloc, config_dir, "settings.toml"));
+}
+
+/// Loads `AppSettings` from `user_path` (creating defaults if the file does not exist yet).
+pub Result<SettingsStore, SettingsError> load(string user_path, mut Allocator alloc) {
+    mut AppSettings val = model.default_settings();
+    if (fs.exists(user_path)) {
+        string text = fs.read_string(user_path, alloc) catch (e) {
+            return err(SettingsError.Io { error: e });
+        };
+        toml.Value root = toml.parse(alloc, text) catch {
+            return err(SettingsError.Parse);
+        };
+        toml.decode(&root, &mut val, alloc) catch {
+            return err(SettingsError.Parse);
+        };
+    }
+    return ok(SettingsStore {
+        path: user_path,
+        value: val,
+    });
+}
+
+void append_toml_escaped(mut builder.StringBuilder* sb, string s) {
+    _ = sb.append_byte('"');
+    for (ch in s) {
+        if (ch == '\\') {
+            _ = sb.append("\\\\");
+        } else if (ch == '"') {
+            _ = sb.append("\\\"");
+        } else if (ch == '\n') {
+            _ = sb.append("\\n");
+        } else if (ch == '\r') {
+            _ = sb.append("\\r");
+        } else {
+            _ = sb.append_byte(ch);
+        }
+    }
+    _ = sb.append_byte('"');
+}
+
+void append_kv_str(mut builder.StringBuilder* sb, string key, string val) {
+    _ = sb.append(key);
+    _ = sb.append(" = ");
+    append_toml_escaped(sb, val);
+    _ = sb.append_byte('\n');
+}
+
+void append_kv_i64(mut builder.StringBuilder* sb, string key, i64 val) {
+    mut u8[32] buf = [];
+    _ = sb.append(key);
+    _ = sb.append(" = ");
+    _ = sb.append(fmt.bufprint(&mut buf, "{}", [fmt.i(val)]));
+    _ = sb.append_byte('\n');
+}
+
+void append_kv_bool(mut builder.StringBuilder* sb, string key, bool val) {
+    _ = sb.append(key);
+    if (val) {
+        _ = sb.append(" = true\n");
+    } else {
+        _ = sb.append(" = false\n");
+    }
+}
+
+/// Atomically writes `self.value` to `self.path` as TOML.
+pub Status<SettingsError> save(SettingsStore* self, mut Allocator alloc) {
+    mut builder.StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+
+    _ = sb.append("# VexMail Settings\nschema_version = 1\n");
+    append_kv_str(&mut sb, "theme", self.value.theme);
+    append_kv_str(&mut sb, "theme_preset", self.value.theme_preset);
+    append_kv_bool(&mut sb, "onboarding_done", self.value.onboarding_done);
+    append_kv_str(&mut sb, "default_inbox", self.value.default_inbox);
+    append_kv_i64(&mut sb, "web_port", self.value.web_port as i64);
+    append_kv_str(&mut sb, "web_bind", self.value.web_bind);
+    append_kv_bool(&mut sb, "web_secure_cookie", self.value.web_secure_cookie);
+    append_kv_str(&mut sb, "web_password_hash", self.value.web_password_hash);
+    append_kv_str(&mut sb, "web_session_secret", self.value.web_session_secret);
+    append_kv_str(&mut sb, "ai_backend", self.value.ai_backend);
+    append_kv_str(&mut sb, "ai_model_path", self.value.ai_model_path);
+    append_kv_str(&mut sb, "ai_http_url", self.value.ai_http_url);
+    append_kv_str(&mut sb, "ai_http_model", self.value.ai_http_model);
+    append_kv_i64(&mut sb, "ai_threads", self.value.ai_threads as i64);
+    append_kv_i64(&mut sb, "ai_gpu_layers", self.value.ai_gpu_layers as i64);
+    append_kv_i64(&mut sb, "ai_ctx_size", self.value.ai_ctx_size as i64);
+    append_kv_str(&mut sb, "ai_compute_mode", self.value.ai_compute_mode);
+    append_kv_str(&mut sb, "bucket_focus_name", self.value.bucket_focus_name);
+    append_kv_i64(&mut sb, "bucket_focus_spam_min", self.value.bucket_focus_spam_min as i64);
+    append_kv_i64(&mut sb, "bucket_focus_spam_max", self.value.bucket_focus_spam_max as i64);
+    append_kv_i64(&mut sb, "bucket_focus_imp_min", self.value.bucket_focus_imp_min as i64);
+    append_kv_i64(&mut sb, "bucket_focus_imp_max", self.value.bucket_focus_imp_max as i64);
+    append_kv_str(&mut sb, "bucket_feed_name", self.value.bucket_feed_name);
+    append_kv_i64(&mut sb, "bucket_feed_spam_min", self.value.bucket_feed_spam_min as i64);
+    append_kv_i64(&mut sb, "bucket_feed_spam_max", self.value.bucket_feed_spam_max as i64);
+    append_kv_i64(&mut sb, "bucket_feed_imp_min", self.value.bucket_feed_imp_min as i64);
+    append_kv_i64(&mut sb, "bucket_feed_imp_max", self.value.bucket_feed_imp_max as i64);
+    append_kv_str(&mut sb, "bucket_screener_name", self.value.bucket_screener_name);
+    append_kv_i64(&mut sb, "bucket_screener_spam_min", self.value.bucket_screener_spam_min as i64);
+    append_kv_i64(&mut sb, "bucket_screener_spam_max", self.value.bucket_screener_spam_max as i64);
+    append_kv_i64(&mut sb, "bucket_screener_imp_min", self.value.bucket_screener_imp_min as i64);
+    append_kv_i64(&mut sb, "bucket_screener_imp_max", self.value.bucket_screener_imp_max as i64);
+    append_kv_str(&mut sb, "bucket_junk_name", self.value.bucket_junk_name);
+    append_kv_i64(&mut sb, "bucket_junk_spam_min", self.value.bucket_junk_spam_min as i64);
+    append_kv_i64(&mut sb, "bucket_junk_spam_max", self.value.bucket_junk_spam_max as i64);
+    append_kv_i64(&mut sb, "bucket_junk_imp_min", self.value.bucket_junk_imp_min as i64);
+    append_kv_i64(&mut sb, "bucket_junk_imp_max", self.value.bucket_junk_imp_max as i64);
+    append_kv_str(&mut sb, "sender_allowlist", self.value.sender_allowlist);
+    append_kv_str(&mut sb, "sender_blocklist", self.value.sender_blocklist);
+    append_kv_str(&mut sb, "key_search", self.value.key_search);
+    append_kv_str(&mut sb, "key_compose", self.value.key_compose);
+    append_kv_str(&mut sb, "key_sidebar", self.value.key_sidebar);
+    append_kv_str(&mut sb, "key_reply", self.value.key_reply);
+    append_kv_str(&mut sb, "key_archive", self.value.key_archive);
+    append_kv_str(&mut sb, "key_star", self.value.key_star);
+    append_kv_str(&mut sb, "key_trash", self.value.key_trash);
+    append_kv_str(&mut sb, "key_next_msg", self.value.key_next_msg);
+    append_kv_str(&mut sb, "key_prev_msg", self.value.key_prev_msg);
+
+    string content = sb.view();
+    fs.write_file_atomic(self.path, str.as_bytes(content)) catch (e) {
+        return Status.Err { error: SettingsError.Io { error: e } };
+    };
+    return Status.Ok;
+}
+
+/// Pure-Vex RFC 8018 PBKDF2-HMAC-SHA256 deriving a 32-byte key (single block, dkLen = 32).
+void pbkdf2_hmac_sha256_32(u8[] password, u8[] salt, u32 iterations, mut u8[] out32) {
+    mut u8[68] salt_block = [];
+    usize slen = salt.len;
+    _ = bytes.copy(salt_block[0..slen], salt);
+    salt_block[slen] = 0;
+    salt_block[slen + 1] = 0;
+    salt_block[slen + 2] = 0;
+    salt_block[slen + 3] = 1;
+
+    sha256.Digest u1 = hmac.sha256(password, salt_block[0..(slen + 4)]);
+    mut u8[32] u_cur = u1.bytes;
+    mut u8[32] acc = u1.bytes;
+
+    for (_ in 1..iterations) {
+        sha256.Digest next_u = hmac.sha256(password, u_cur);
+        u_cur = next_u.bytes;
+        for (j in 0..32) {
+            acc[j] = acc[j] ^ u_cur[j];
+        }
+    }
+
+    _ = bytes.copy(out32[0..32], acc);
+    crypto.secure_zero(&mut salt_block);
+    crypto.secure_zero(&mut u_cur);
+    crypto.secure_zero(&mut acc);
+}
+
+/// Hashes `password` using PBKDF2-HMAC-SHA256 (RFC 8018) with explicit iteration count.
+/// Format: `$pbkdf2-sha256$<iterations>$<salt_b64>$<hash_b64>`.
+pub Result<string, PasswordError> hash_password_with_iterations(
+    mut Allocator alloc,
+    string password,
+    u32 iterations,
+) {
+    if (password.len < MIN_PASSWORD_LEN) {
+        return err(PasswordError.TooShort);
+    }
+
+    mut u8[16] salt = [];
+    crypto.fill_random(&mut salt) catch return err(PasswordError.EntropyFailed);
+
+    mut u8[32] digest = [];
+    pbkdf2_hmac_sha256_32(str.as_bytes(password), salt, iterations, &mut digest);
+
+    mut u8[32] salt_b64_buf = [];
+    mut u8[64] hash_b64_buf = [];
+    string salt_b64 = base64.encode(salt, &mut salt_b64_buf, base64.Variant.StandardNoPad);
+    string hash_b64 = base64.encode(digest, &mut hash_b64_buf, base64.Variant.StandardNoPad);
+
+    string encoded = fmt.format(
+        alloc,
+        "$pbkdf2-sha256${}${}${}",
+        [
+            fmt.u(iterations as u64),
+            fmt.s(salt_b64),
+            fmt.s(hash_b64),
+        ],
+    ) catch {
+        crypto.secure_zero(&mut salt);
+        crypto.secure_zero(&mut digest);
+        return err(PasswordError.OutOfMemory);
+    };
+
+    crypto.secure_zero(&mut salt);
+    crypto.secure_zero(&mut digest);
+    return ok(encoded);
+}
+
+/// Hashes `password` using default production PBKDF2-HMAC-SHA256 parameters.
+pub Result<string, PasswordError> hash_password(mut Allocator alloc, string password) {
+    return hash_password_with_iterations(alloc, password, DEFAULT_PBKDF2_ITERATIONS);
+}
+
+/// Verifies `password` against an encoded `$pbkdf2-sha256$...` hash in constant time.
+pub bool verify_password(string password, string encoded) {
+    if (encoded.len == 0) {
+        return false;
+    }
+    string rest = str.strip_prefix(encoded, "$pbkdf2-sha256$") ?? "";
+    if (rest.len == 0) {
+        return false;
+    }
+
+    Option<str.Pair> p1 = str.split_once(rest, "$");
+    if (p1.is_none()) {
+        return false;
+    }
+    str.Pair pair1 = p1.unwrap();
+    u64 iter_u64 = str.parse_u64(pair1.first, 10) catch return false;
+    if (iter_u64 == 0 || iter_u64 > 10_000_000) {
+        return false;
+    }
+
+    Option<str.Pair> p2 = str.split_once(pair1.second, "$");
+    if (p2.is_none()) {
+        return false;
+    }
+    str.Pair pair2 = p2.unwrap();
+    string salt_b64 = pair2.first;
+    string hash_b64 = pair2.second;
+
+    mut u8[64] salt_buf = [];
+    usize salt_len = base64.decode(salt_b64, &mut salt_buf, base64.Variant.StandardNoPad) catch return false;
+    if (salt_len < 8 || salt_len > 64) {
+        return false;
+    }
+
+    mut u8[64] expected_buf = [];
+    usize hash_len = base64.decode(hash_b64, &mut expected_buf, base64.Variant.StandardNoPad) catch return false;
+    if (hash_len != 32) {
+        return false;
+    }
+
+    mut u8[32] derived = [];
+    pbkdf2_hmac_sha256_32(str.as_bytes(password), salt_buf[0..salt_len], iter_u64 as u32, &mut derived);
+
+    bool matched = crypto.constant_time_eq(derived, expected_buf[0..32]);
+    crypto.secure_zero(&mut salt_buf);
+    crypto.secure_zero(&mut expected_buf);
+    crypto.secure_zero(&mut derived);
+    return matched;
+}
+
+/// Generates a 32-byte cryptographically random hex string (64 chars) for signing cookies.
+pub Result<string, io.IoError> generate_session_secret(mut Allocator alloc) {
+    mut u8[32] raw = [];
+    try crypto.fill_random(&mut raw);
+    string s = hex.encode_alloc(alloc, raw) catch return err(io.IoError.Other);
+    crypto.secure_zero(&mut raw);
+    return ok(s);
+}
+
+/// Ensures `st.value.web_session_secret` is populated (generating and saving if missing).
+pub Status<SettingsError> ensure_session_secret(
+    mut SettingsStore* st,
+    mut Allocator alloc,
+) {
+    if (st.value.web_session_secret.len >= 32) {
+        return Status.Ok;
+    }
+    string secret = generate_session_secret(alloc) catch (e) {
+        return Status.Err { error: SettingsError.Io { error: e } };
+    };
+    st.value.web_session_secret = secret;
+    return st.save(alloc);
+}
+
+// --- AEAD Credential Encryption (XChaCha20-Poly1305) ---
+
+string CRED_AAD = "vexmail.cred.v1";
+
+/// Converts a security mode string (`"tls"`, `"starttls"`, `"plain"`) to `mail.Security`.
+pub mail.Security parse_security(string s) {
+    if (str.eq_ignore_ascii_case(s, "starttls")) return mail.Security.StartTls;
+    if (str.eq_ignore_ascii_case(s, "plain")) return mail.Security.Plain;
+    return mail.Security.Tls;
+}
+
+/// Encrypts `plaintext` with XChaCha20-Poly1305 into `"v1:<nonce_b64>:<ct_b64>:<tag_b64>"`.
+pub Result<string, SettingsError> encrypt_secret(mut Allocator alloc, u8[32] key, string plaintext) {
+    mut u8[24] nonce = [];
+    crypto.fill_random(&mut nonce) catch return err(SettingsError.Crypto);
+
+    u8[] pt = str.as_bytes(plaintext);
+    mut u8[] ct = mem.alloc_slice<u8>(alloc, pt.len + 1) catch return err(SettingsError.OutOfMemory);
+    defer mem.free_slice(alloc, ct);
+    mut u8[16] tag = [];
+
+    aead.xchacha20_poly1305_seal(
+        key,
+        nonce,
+        str.as_bytes(CRED_AAD),
+        pt,
+        @slice(&mut ct[0], pt.len),
+        &mut tag,
+    ) catch return err(SettingsError.Crypto);
+
+    mut u8[48] nonce_b64_buf = [];
+    mut u8[32] tag_b64_buf = [];
+    string nonce_b64 = base64.encode(nonce, &mut nonce_b64_buf, base64.Variant.StandardNoPad);
+    string tag_b64 = base64.encode(tag, &mut tag_b64_buf, base64.Variant.StandardNoPad);
+    string ct_b64 = base64.encode_alloc(alloc, ct[0..pt.len], base64.Variant.StandardNoPad) catch return err(SettingsError.OutOfMemory);
+    defer if (ct_b64.len > 0) { mem.free_slice(alloc, @slice(ct_b64.ptr as mut u8*, ct_b64.len)); }
+
+    string out = fmt.format(
+        alloc,
+        "v1:{}:{}:{}",
+        [fmt.s(nonce_b64), fmt.s(ct_b64), fmt.s(tag_b64)],
+    ) catch return err(SettingsError.OutOfMemory);
+    return ok(out);
+}
+
+/// Decrypts an XChaCha20-Poly1305 `"v1:<nonce_b64>:<ct_b64>:<tag_b64>"` secret.
+pub Result<string, SettingsError> decrypt_secret(mut Allocator alloc, u8[32] key, string encoded) {
+    string rest = str.strip_prefix(encoded, "v1:") ?? "";
+    if (rest.len == 0) return err(SettingsError.Crypto);
+
+    Option<str.Pair> p1 = str.split_once(rest, ":");
+    if (p1.is_none()) return err(SettingsError.Crypto);
+    string nonce_b64 = p1.unwrap().first;
+
+    Option<str.Pair> p2 = str.split_once(p1.unwrap().second, ":");
+    if (p2.is_none()) return err(SettingsError.Crypto);
+    string ct_b64 = p2.unwrap().first;
+    string tag_b64 = p2.unwrap().second;
+
+    mut u8[32] nonce_buf = [];
+    usize nonce_len = base64.decode(nonce_b64, &mut nonce_buf, base64.Variant.StandardNoPad) catch return err(SettingsError.Crypto);
+    if (nonce_len != 24) return err(SettingsError.Crypto);
+    mut u8[24] nonce = [];
+    _ = bytes.copy(&mut nonce, nonce_buf[0..24]);
+
+    mut u8[32] tag_buf = [];
+    usize tag_len = base64.decode(tag_b64, &mut tag_buf, base64.Variant.StandardNoPad) catch return err(SettingsError.Crypto);
+    if (tag_len != 16) return err(SettingsError.Crypto);
+    mut u8[16] tag = [];
+    _ = bytes.copy(&mut tag, tag_buf[0..16]);
+
+    mut u8[] ct = base64.decode_alloc(alloc, ct_b64, base64.Variant.StandardNoPad) catch return err(SettingsError.Crypto);
+    defer if (ct.len > 0) { mem.free_slice(alloc, ct); }
+
+    if (ct.len == 0) {
+        mut u8[1] dummy = [];
+        aead.xchacha20_poly1305_open(key, nonce, str.as_bytes(CRED_AAD), ct, tag, @slice(&mut dummy[0], 0)) catch return err(SettingsError.Crypto);
+        return ok("");
+    }
+
+    mut u8[] pt = mem.alloc_slice<u8>(alloc, ct.len) catch return err(SettingsError.OutOfMemory);
+    errdefer mem.free_slice(alloc, pt);
+    aead.xchacha20_poly1305_open(key, nonce, str.as_bytes(CRED_AAD), ct, tag, pt) catch return err(SettingsError.Crypto);
+    return ok(str.from_bytes(pt));
+}
+
+/// Loads the 32-byte credential master key from `VEXMAIL_MASTER_KEY` (64 hex chars) or `<config_dir>/master.key`.
+pub Result<u8[32], SettingsError> load_or_create_master_key(string config_dir, mut Allocator alloc) {
+    Option<string> env_hex = os.env("VEXMAIL_MASTER_KEY");
+    if (env_hex.is_some() && env_hex.unwrap().len == 64) {
+        mut u8[32] env_key = [];
+        usize n = hex.decode(env_hex.unwrap(), &mut env_key) catch return err(SettingsError.Crypto);
+        if (n == 32) return ok(env_key);
+    }
+
+    string key_path = join2(alloc, config_dir, "master.key");
+    if (fs.exists(key_path)) {
+        mut u8[] raw = fs.read_all(key_path, alloc) catch (e) return err(SettingsError.Io { error: e });
+        if (raw.len >= 32) {
+            mut u8[32] k = [];
+            _ = bytes.copy(&mut k, raw[0..32]);
+            return ok(k);
+        }
+    }
+
+    mut u8[32] fresh = [];
+    crypto.fill_random(&mut fresh) catch return err(SettingsError.Crypto);
+    fs.write_file_atomic(key_path, fresh) catch (e) return err(SettingsError.Io { error: e });
+    _ = fs.set_permissions(key_path, 0x180); // 0600 owner read/write only
+    return ok(fresh);
+}
+
+/// Encrypts an account password with the master key and returns the encoded ciphertext.
+pub Result<string, SettingsError> encrypt_account_password(
+    string config_dir,
+    string password,
+    mut Allocator alloc,
+) {
+    if (password.len == 0) {
+        return ok("");
+    }
+    u8[32] key = try load_or_create_master_key(config_dir, alloc);
+    return encrypt_secret(alloc, key, password);
+}
+
+/// Decrypts an account's `password_enc`, falling back to `VEXMAIL_MAIL_PASSWORD` if empty.
+pub Result<string, SettingsError> decrypt_account_password(
+    string config_dir,
+    string password_enc,
+    mut Allocator alloc,
+) {
+    if (password_enc.len > 0) {
+        u8[32] key = try load_or_create_master_key(config_dir, alloc);
+        return decrypt_secret(alloc, key, password_enc);
+    }
+    Option<string> env_pw = os.env("VEXMAIL_MAIL_PASSWORD");
+    if (env_pw.is_some() && env_pw.unwrap().len > 0) {
+        return ok(env_pw.unwrap());
+    }
+    return ok("");
+}
+
+test "aead xchacha20-poly1305 credential encrypt decrypt and tamper rejection" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-aead").unwrap();
+    defer tmp.cleanup();
+
+    u8[32] key = load_or_create_master_key(tmp.path(), &mut arena).unwrap();
+    u8[32] key2 = load_or_create_master_key(tmp.path(), &mut arena).unwrap();
+    assert(crypto.constant_time_eq(key, key2));
+
+    string enc = encrypt_secret(&mut arena, key, "app-specific-imap-pass!").unwrap();
+    assert(str.starts_with(enc, "v1:"));
+    assert(!str.contains(enc, "app-specific-imap-pass!"));
+
+    string dec = decrypt_secret(&mut arena, key, enc).unwrap();
+    assert_eq(dec, "app-specific-imap-pass!");
+
+    // Wrong key must fail authentication
+    mut u8[32] bad_key = key;
+    bad_key[0] = bad_key[0] ^ 0xFF;
+    Result<string, SettingsError> bad_res = decrypt_secret(&mut arena, bad_key, enc);
+    assert(bad_res.is_err());
+}
+
+test "pbkdf2-sha256 password hash and verify" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    Result<string, PasswordError> short_res = hash_password_with_iterations(&mut arena, "short", 100);
+    assert(short_res.is_err());
+
+    string hashed = hash_password_with_iterations(&mut arena, "correct-horse-battery", 100).unwrap();
+    assert(str.starts_with(hashed, "$pbkdf2-sha256$100$"));
+    assert(verify_password("correct-horse-battery", hashed));
+    assert(!verify_password("wrong-password", hashed));
+    assert(!verify_password("correct-horse-battery", ""));
+    assert(!verify_password("correct-horse-battery", "$bad$hash"));
+}
+
+test "settings store load save roundtrip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-settings").unwrap();
+    defer tmp.cleanup();
+
+    string cfg_path = default_settings_path(tmp.path(), &mut arena).unwrap();
+    _ = fs.remove(cfg_path);
+
+    mut SettingsStore st = load(cfg_path, &mut arena).unwrap();
+    assert_eq(st.value.web_port, 7425 as u16);
+    assert_eq(st.value.theme, "system");
+    assert_eq(st.value.theme_preset, "geist");
+    assert(!st.value.onboarding_done);
+
+    st.value.web_port = 8123;
+    ensure_session_secret(&mut st, &mut arena).unwrap();
+    assert(st.value.web_session_secret.len == 64);
+
+    mut SettingsStore st2 = load(cfg_path, &mut arena).unwrap();
+    assert_eq(st2.value.web_port, 8123 as u16);
+    assert_eq(st2.value.web_session_secret, st.value.web_session_secret);
+}

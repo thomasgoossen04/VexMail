@@ -1,0 +1,282 @@
+module sync.outbox;
+
+import app.recovery;
+import mail;
+import mail.MailError;
+import mail.mime as mmime;
+import mail.smtp;
+import mime;
+import model.OutboxItem;
+import std.collections.list.List;
+import std.core.*;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.testing;
+import std.thread;
+import std.time;
+import store.db;
+import store.db.MailDb;
+
+string DRAFT_DOC_ID = "compose-draft";
+
+pub struct SmtpConfig {
+    pub mail.Endpoint endpoint;
+    pub mail.Auth auth;
+    pub string from_name;
+    pub string from_addr;
+    pub string ehlo_domain;
+}
+
+pub struct DrainReport {
+    pub u32 sent;
+    pub u32 failed;
+}
+
+pub struct RecoveredDraft {
+    pub string to_addr;
+    pub string subject;
+    pub string body_text;
+}
+
+/// Tests SMTP connectivity and authentication, returning a short human-readable summary.
+pub Result<string, MailError> test_connection(mut Allocator alloc, SmtpConfig* cfg) {
+    mut string ehlo = cfg.ehlo_domain;
+    if (ehlo.len == 0) ehlo = "vexmail.local";
+    mut smtp.Client client = try smtp.Client.connect(alloc, &cfg.endpoint, ehlo);
+    defer client.close();
+    try client.login(cfg.auth);
+    _ = client.quit();
+    return ok("SMTP OK");
+}
+
+/// Sends a single `OutboxItem` over SMTP via `mail.smtp.Client`.
+pub Status<MailError> send_item(mut Allocator alloc, SmtpConfig* cfg, OutboxItem* item) {
+    mmime.Draft draft = try mime.build_draft(
+        alloc,
+        cfg.from_name,
+        cfg.from_addr,
+        item.to_addr,
+        item.cc_addr,
+        item.subject,
+        item.body_text,
+        "",
+    );
+
+    mut string ehlo = cfg.ehlo_domain;
+    if (ehlo.len == 0) ehlo = "vexmail.local";
+
+    mut smtp.Client client = try smtp.Client.connect(alloc, &cfg.endpoint, ehlo);
+    defer client.close();
+    try client.login(cfg.auth);
+    try client.send(&draft);
+    _ = client.quit();
+    return Status.Ok;
+}
+
+/// Drains queued `OutboxItem`s from `db` for `account_id` (or all items if `account_id == 0`).
+pub DrainReport drain_outbox_for_account(mut Allocator alloc, SmtpConfig* cfg, mut MailDb* db, u64 account_id) {
+    mut DrainReport rep = DrainReport { sent: 0, failed: 0 };
+    mut List<OutboxItem> items = db.list_outbox(alloc) catch return rep;
+    defer items.destroy();
+
+    OutboxItem[] slice = items.items();
+    for (i in 0..slice.len) {
+        OutboxItem item = slice[i];
+        if (account_id != 0 && item.account_id != account_id) continue;
+        Status<MailError> res = send_item(alloc, cfg, &item);
+        if (res.is_ok()) {
+            _ = db.delete_outbox(item.id);
+            rep.sent += 1;
+        } else {
+            mut OutboxItem updated = item;
+            updated.attempts += 1;
+            updated.last_error = mail.error_name(res.unwrap_err());
+            _ = db.put_outbox(&updated);
+            rep.failed += 1;
+        }
+    }
+    return rep;
+}
+
+/// Drains all queued `OutboxItem`s from `db`, deleting sent items and recording errors on failures.
+pub DrainReport drain_outbox(mut Allocator alloc, SmtpConfig* cfg, mut MailDb* db) {
+    return drain_outbox_for_account(alloc, cfg, db, 0);
+}
+
+// --- Crash-Safe Draft Autosave (`app.recovery`) ---
+
+/// Persists the active composer draft atomically under `<data_dir>/recovery/`.
+pub void autosave_draft(string data_dir, string to_addr, string subject, string body_text, mut Allocator alloc) {
+    if (data_dir.len == 0) return;
+    if (to_addr.len == 0 && subject.len == 0 && body_text.len == 0) {
+        clear_draft(data_dir, alloc);
+        return;
+    }
+    mut StringBuilder sb = builder.create(alloc);
+    defer sb.destroy();
+    _ = sb.append(to_addr);
+    _ = sb.append_byte('\n');
+    _ = sb.append(subject);
+    _ = sb.append_byte('\n');
+    _ = sb.append(body_text);
+    _ = recovery.autosave(data_dir, DRAFT_DOC_ID, "VexMail Draft", "", str.as_bytes(sb.view()), alloc);
+}
+
+/// Loads any unsaved draft left by a previous session/crash, or `none` if none exists.
+pub Option<RecoveredDraft> load_recovered_draft(string data_dir, mut Allocator alloc) {
+    if (data_dir.len == 0) return none();
+    recovery.Entry[] entries = recovery.list_recoverable(data_dir, alloc) catch return none();
+    for (i in 0..entries.len) {
+        if (entries[i].doc_id == DRAFT_DOC_ID) {
+            string payload = str.from_bytes(entries[i].content);
+            Option<str.Pair> p1 = str.split_once(payload, "\n");
+            if (p1.is_none()) return none();
+            string to_addr = p1.unwrap().first;
+            Option<str.Pair> p2 = str.split_once(p1.unwrap().second, "\n");
+            if (p2.is_none()) {
+                return some(RecoveredDraft { to_addr: to_addr, subject: p1.unwrap().second, body_text: "" });
+            }
+            return some(RecoveredDraft {
+                to_addr: to_addr,
+                subject: p2.unwrap().first,
+                body_text: p2.unwrap().second,
+            });
+        }
+    }
+    return none();
+}
+
+/// Clears the draft autosave journal after sending or discarding a message.
+pub void clear_draft(string data_dir, mut Allocator alloc) {
+    if (data_dir.len == 0) return;
+    _ = recovery.clear_journal(data_dir, DRAFT_DOC_ID, alloc);
+}
+
+// --- Local TCP Mock SMTP Server Integration Test ---
+
+struct MockSmtpServer {
+    net.TcpListener listener;
+    bool received_data;
+}
+
+void mock_smtp_worker(mut void* arg) {
+    mut MockSmtpServer* srv = arg as mut MockSmtpServer*;
+    mut net.TcpStream conn = srv.listener.accept() catch return;
+    defer conn.close();
+
+    _ = io.write_str(&mut conn, "220 mock.smtp.local ESMTP ready\r\n");
+
+    mut u8[2048] buf = [];
+    mut bool in_data = false;
+    while (true) {
+        usize n = conn.read(&mut buf) catch break;
+        if (n == 0) break;
+        string chunk = str.from_bytes(buf[0..n]);
+
+        if (in_data) {
+            if (str.contains(chunk, "\r\n.\r\n") || str.starts_with(chunk, ".\r\n")) {
+                in_data = false;
+                srv.received_data = true;
+                _ = io.write_str(&mut conn, "250 2.0.0 Queued\r\n");
+            }
+            continue;
+        }
+
+        if (str.starts_with(chunk, "EHLO")) {
+            _ = io.write_str(&mut conn, "250-mock.smtp.local\r\n250 AUTH PLAIN LOGIN\r\n");
+        } else if (str.starts_with(chunk, "AUTH")) {
+            _ = io.write_str(&mut conn, "235 2.7.0 Authentication successful\r\n");
+        } else if (str.starts_with(chunk, "MAIL FROM") || str.starts_with(chunk, "RCPT TO")) {
+            _ = io.write_str(&mut conn, "250 2.1.0 OK\r\n");
+        } else if (str.starts_with(chunk, "DATA")) {
+            in_data = true;
+            _ = io.write_str(&mut conn, "354 End data with <CR><LF>.<CR><LF>\r\n");
+        } else if (str.starts_with(chunk, "QUIT")) {
+            _ = io.write_str(&mut conn, "221 2.0.0 Bye\r\n");
+            break;
+        } else {
+            _ = io.write_str(&mut conn, "250 OK\r\n");
+        }
+    }
+}
+
+test "drain_outbox sends queued message to local mock SMTP server" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener listener = net.listen(bind_addr).unwrap();
+    u16 port = listener.local_addr().unwrap().port;
+
+    mut MockSmtpServer srv = MockSmtpServer { listener: listener, received_data: false };
+    mut thread.Thread t = thread.spawn(&mut heap, mock_smtp_worker, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+
+    OutboxItem item = OutboxItem {
+        id: 1,
+        account_id: 1,
+        to_addr: "recipient@example.org",
+        cc_addr: "",
+        subject: "SMTP Integration Test",
+        body_text: "Delivered over local TCP SMTP!",
+        created_at: 1700000000,
+        attempts: 0,
+        last_error: "",
+    };
+    mail_db.put_outbox(&item).unwrap();
+
+    SmtpConfig cfg = SmtpConfig {
+        endpoint: mail.Endpoint {
+            host: "127.0.0.1",
+            port: port,
+            security: mail.Security.Plain,
+            timeout: time.from_secs(5),
+        },
+        auth: mail.Auth.Password { user: "ada", password: "secret" },
+        from_name: "Ada",
+        from_addr: "ada@example.com",
+        ehlo_domain: "vexmail.local",
+    };
+
+    DrainReport rep = drain_outbox(&mut arena, &cfg, &mut mail_db);
+    t.join();
+    srv.listener.close();
+
+    assert_eq(rep.sent, 1 as u32);
+    assert_eq(rep.failed, 0 as u32);
+    assert(srv.received_data);
+
+    Option<OutboxItem> remaining = mail_db.get_outbox(1, &mut arena).unwrap();
+    assert(remaining.is_none());
+}
+
+test "app.recovery draft autosave, recover, and clear roundtrip" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-draft").unwrap();
+    defer tmp.cleanup();
+
+    autosave_draft(tmp.path(), "bob@example.com", "Draft Subject", "Line 1\nLine 2", &mut arena);
+
+    Option<RecoveredDraft> rec = load_recovered_draft(tmp.path(), &mut arena);
+    assert(rec.is_some());
+    RecoveredDraft d = rec.unwrap();
+    assert_eq(d.to_addr, "bob@example.com");
+    assert_eq(d.subject, "Draft Subject");
+    assert_eq(d.body_text, "Line 1\nLine 2");
+
+    clear_draft(tmp.path(), &mut arena);
+    Option<RecoveredDraft> after = load_recovered_draft(tmp.path(), &mut arena);
+    assert(after.is_none());
+}

@@ -1,0 +1,212 @@
+module ai.http_scorer;
+
+import ai.scorer;
+import ai.scorer.AiError;
+import ai.scorer.MailScorer;
+import ai.scorer.ScoreInput;
+import ai.scorer.ScoreOutput;
+import std.core.*;
+import std.fmt;
+import std.http;
+import std.http.Header;
+import std.http.Method;
+import std.http.client;
+import std.io;
+import std.json;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.thread;
+import std.time;
+
+/// OpenAI-compatible HTTP `MailScorer` targeting `llama-server`, Ollama, or compatible endpoints.
+pub struct HttpScorer : MailScorer {
+    pub string base_url;
+    pub string model_name;
+    pub u32 timeout_secs;
+}
+
+pub bool is_ready(HttpScorer* self) {
+    return self.base_url.len > 0;
+}
+
+string build_endpoint_url(mut Allocator alloc, string base_url) {
+    string trimmed = str.trim_end(base_url);
+    if (str.ends_with(trimmed, "/v1/chat/completions")) {
+        return trimmed;
+    }
+    mut StringBuilder sb = builder.create(alloc);
+    _ = sb.append(trimmed);
+    if (!str.ends_with(trimmed, "/")) {
+        _ = sb.append_byte('/');
+    }
+    _ = sb.append("v1/chat/completions");
+    return sb.finish();
+}
+
+string build_request_body(mut Allocator alloc, string model_name, string user_prompt) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut json.Writer w = json.writer(&mut sb, 0);
+    w.begin_object();
+
+    mut string mdl = model_name;
+    if (mdl.len == 0) mdl = "default";
+    w.key("model");
+    w.write_string(mdl);
+
+    w.key("temperature");
+    w.write_float(0.0);
+
+    w.key("max_tokens");
+    w.write_int(160);
+
+    w.key("response_format");
+    w.begin_object();
+    w.key("type");
+    w.write_string("json_object");
+    w.end_object();
+
+    w.key("messages");
+    w.begin_array();
+
+    w.begin_object();
+    w.key("role");
+    w.write_string("system");
+    w.key("content");
+    w.write_string(scorer.SYSTEM_PROMPT);
+    w.end_object();
+
+    w.begin_object();
+    w.key("role");
+    w.write_string("user");
+    w.key("content");
+    w.write_string(user_prompt);
+    w.end_object();
+
+    w.end_array();
+    w.end_object();
+    return sb.finish();
+}
+
+pub Result<ScoreOutput, AiError> score(mut HttpScorer* self, ScoreInput* input, mut Allocator alloc) {
+    if (!self.is_ready()) {
+        return err(AiError.NotReady);
+    }
+
+    mut u32 to_s = self.timeout_secs;
+    if (to_s == 0) to_s = 30;
+
+    string url = build_endpoint_url(alloc, self.base_url);
+    string user_prompt = scorer.build_user_prompt(alloc, input);
+    string req_body = build_request_body(alloc, self.model_name, user_prompt);
+
+    mut client.Client c = client.create(alloc, client.Options {
+        timeout: time.from_secs(to_s as i64),
+        connect_timeout: time.from_secs(10),
+    });
+    defer c.destroy();
+
+    Header[2] hdrs = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "application/json" },
+    ];
+    client.Request req = client.Request {
+        method: Method.Post,
+        url: url,
+        headers: hdrs,
+        body: str.as_bytes(req_body),
+    };
+
+    mut client.Response resp = c.send(&req) catch (e) {
+        if (client.error_name(e) == "TimedOut") {
+            return err(AiError.Timeout);
+        }
+        Option<u16> code_opt = client.status_code(e);
+        if (code_opt.is_some()) {
+            return err(AiError.HttpStatus { code: code_opt.unwrap() });
+        }
+        return err(AiError.Network);
+    };
+    defer resp.destroy();
+
+    u16 status_code = resp.status().code;
+    if (status_code < 200 || status_code >= 300) {
+        return err(AiError.HttpStatus { code: status_code });
+    }
+
+    string resp_text = resp.text();
+    json.Value root = json.parse(alloc, resp_text) catch return err(AiError.InvalidResponse);
+    Option<string> content_opt = root.get("choices").at(0).get("message").get("content").as_str();
+    if (content_opt.is_none()) {
+        return err(AiError.InvalidResponse);
+    }
+
+    return scorer.parse_score_json(alloc, content_opt.unwrap());
+}
+
+// --- Local TCP Mock OpenAI HTTP Server Test ---
+
+struct MockLlmServer {
+    net.TcpListener listener;
+}
+
+void mock_llm_worker(mut void* arg) {
+    mut MockLlmServer* srv = arg as mut MockLlmServer*;
+    mut net.TcpStream conn = srv.listener.accept() catch return;
+    defer conn.close();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    _ = http.read_request(&mut arena, &mut conn, http.default_limits()) catch return;
+
+    string body = "{\"choices\":[{\"message\":{\"content\":\"{\\\"spam\\\": 7, \\\"importance\\\": 89, \\\"reason\\\": \\\"Direct reply from colleague\\\"}\"}}]}";
+    mut u8[512] resp_buf = [];
+    string raw_resp = fmt.bufprint(
+        &mut resp_buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        [fmt.u(body.len as u64), fmt.s(body)],
+    );
+    _ = io.write_str(&mut conn, raw_resp);
+}
+
+test "HttpScorer scores email against local mock OpenAI HTTP server" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener listener = net.listen(bind_addr).unwrap();
+    u16 port = listener.local_addr().unwrap().port;
+
+    mut MockLlmServer srv = MockLlmServer { listener: listener };
+    mut thread.Thread t = thread.spawn(&mut heap, mock_llm_worker, (&mut srv) as mut void*).unwrap();
+
+    string url = fmt.format(&mut arena, "http://127.0.0.1:{}", [fmt.u(port as u64)]).unwrap();
+    mut HttpScorer hs = HttpScorer {
+        base_url: url,
+        model_name: "qwen2.5-1.5b",
+        timeout_secs: 5,
+    };
+
+    ScoreInput inp = ScoreInput {
+        from_addr: "claire@studio.example",
+        from_name: "Claire",
+        subject: "Re: Release notes",
+        auth_results: "spf=pass",
+        body_excerpt: "Can you review the PR before 4pm?",
+    };
+
+    ScoreOutput out = hs.score(&inp, &mut arena).unwrap();
+    t.join();
+    srv.listener.close();
+
+    assert_eq(out.spam_pct, 7 as u8);
+    assert_eq(out.importance_pct, 89 as u8);
+    assert_eq(out.reason, "Direct reply from colleague");
+}

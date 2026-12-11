@@ -1,0 +1,21 @@
+# Vex build outputs
+/target/
+*.lock.tmp
+
+# Native llama.cpp clone & CMake build artifacts (fetched/built by [[pre_build]])
+/vendor/llama.cpp/
+/native/build/
+/native/build-*/
+
+# Local runtime data & models
+*.kv
+*.gguf
+*.part
+*.log
+master.key
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

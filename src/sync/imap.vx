@@ -1,0 +1,400 @@
+module sync.imap;
+
+import mail;
+import mail.MailError;
+import mail.imap;
+import mime;
+import model.Email;
+import model.EmailBody;
+import model.SyncState;
+import std.core.*;
+import std.fmt;
+import std.io;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.string as str;
+import std.thread;
+import std.time;
+import store.db;
+import store.db.MailDb;
+
+pub struct ImapConfig {
+    pub mail.Endpoint endpoint;
+    pub mail.Auth auth;
+    pub u64 account_id;
+}
+
+pub struct SyncReport {
+    pub u32 fetched;
+    pub u32 updated;
+    pub u32 vanished;
+    pub u32 total_exists;
+    pub u32 uid_validity;
+    pub u64 highest_modseq;
+}
+
+/// Computes a stable, collision-resistant `Email.id` from `(account_id, uid_validity, uid)`.
+pub u64 email_id_for(u64 account_id, u32 uid_validity, u32 uid) {
+    u64 hi = ((account_id & 0xFFFF) << 48) | (((uid_validity as u64) & 0xFFFF) << 32);
+    return hi | (uid as u64);
+}
+
+/// Tests IMAP connectivity and credentials, returning a short human-readable status.
+pub Result<string, MailError> test_connection(mut Allocator alloc, ImapConfig* cfg) {
+    mut imap.Client client = try imap.Client.connect(alloc, &cfg.endpoint);
+    defer client.close();
+    try client.login(cfg.auth);
+    Result<imap.MailboxInfo[], MailError> boxes_res = client.list(alloc, "", "*");
+    mut usize count = 0;
+    if (boxes_res.is_ok()) {
+        count = boxes_res.unwrap().len;
+    }
+    _ = client.logout();
+    string msg = fmt.format(alloc, "IMAP OK ({} folders)", [fmt.u(count as u64)]) ?? "IMAP OK";
+    return ok(msg);
+}
+
+void apply_flag_update(mut MailDb* db, u64 email_id, imap.FetchItem* it, mut Allocator alloc) {
+    if (!it.has_flags) return;
+    Option<Email> cur_opt = db.get_email(email_id, alloc) ?? none<Email>();
+    if (cur_opt.is_none()) return;
+    mut Email e = cur_opt.unwrap();
+    e.unread = !it.has_flag("\\Seen");
+    e.flagged = it.has_flag("\\Flagged");
+    _ = db.put_email(&e);
+}
+
+/// Deletes cached messages matching a simple comma-separated / `lo:hi` IMAP UID sequence set.
+u32 apply_vanished_uids(mut MailDb* db, u64 account_id, u32 uid_validity, string seq_set) {
+    if (seq_set.len == 0) return 0;
+    mut u32 removed = 0;
+    mut str.SplitIter it = str.split(seq_set, ",");
+    while (true) {
+        Option<string> tok_opt = it.next();
+        if (tok_opt.is_none()) break;
+        string tok = str.trim(tok_opt.unwrap());
+        if (tok.len == 0) continue;
+        Option<str.Pair> range = str.split_once(tok, ":");
+        if (range.is_some()) {
+            u64 lo = str.parse_u64(range.unwrap().first, 10) catch continue;
+            u64 hi = str.parse_u64(range.unwrap().second, 10) catch continue;
+            if (hi >= lo && hi - lo < 10_000) {
+                mut u64 u = lo;
+                while (u <= hi) {
+                    _ = db.delete_email(email_id_for(account_id, uid_validity, u as u32));
+                    removed += 1;
+                    u += 1;
+                }
+            }
+        } else {
+            u64 u = str.parse_u64(tok, 10) catch continue;
+            _ = db.delete_email(email_id_for(account_id, uid_validity, u as u32));
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+/// Synchronizes `folder` from IMAP into `db` using QRESYNC / CONDSTORE when supported,
+/// falling back cleanly to incremental UID range fetch.
+pub Result<SyncReport, MailError> sync_folder(
+    mut Allocator alloc,
+    ImapConfig* cfg,
+    string folder,
+    mut MailDb* db,
+    u32 max_initial,
+) {
+    mut imap.Client client = try imap.Client.connect(alloc, &cfg.endpoint);
+    defer client.close();
+    try client.login(cfg.auth);
+
+    bool has_qresync = client.has_capability("QRESYNC");
+    bool has_condstore = client.has_capability("CONDSTORE") || has_qresync;
+    if (has_qresync) {
+        _ = client.enable(alloc, ["QRESYNC"]);
+    } else if (has_condstore) {
+        _ = client.enable(alloc, ["CONDSTORE"]);
+    }
+
+    Option<SyncState> prev_opt = db.get_sync_state(cfg.account_id, folder, alloc) ?? none<SyncState>();
+    mut u32 prev_uid_validity = 0;
+    mut u64 prev_modseq = 0;
+    mut u32 last_uid = 0;
+    if (prev_opt.is_some()) {
+        SyncState ps = prev_opt.unwrap();
+        prev_uid_validity = ps.uid_validity;
+        prev_modseq = ps.highest_modseq;
+        last_uid = ps.last_uid;
+    }
+
+    mut imap.MailboxStatus st = imap.MailboxStatus {};
+    if (has_qresync && prev_uid_validity > 0 && prev_modseq > 0) {
+        imap.Resync resync = imap.Resync {
+            uid_validity: prev_uid_validity,
+            modseq: prev_modseq,
+            known_uids: "",
+        };
+        st = try client.select_qresync(alloc, folder, resync);
+    } else {
+        st = try client.select(alloc, folder);
+    }
+
+    // UIDVALIDITY changed: discard prior UID cursor.
+    if (prev_uid_validity != 0 && st.uid_validity != 0 && prev_uid_validity != st.uid_validity) {
+        last_uid = 0;
+        prev_modseq = 0;
+    }
+
+    mut SyncReport rep = SyncReport {
+        fetched: 0,
+        updated: 0,
+        vanished: 0,
+        total_exists: st.exists,
+        uid_validity: st.uid_validity,
+        highest_modseq: st.highest_modseq,
+    };
+
+    // Apply QRESYNC vanished & changed items returned during SELECT.
+    if (st.vanished.len > 0) {
+        rep.vanished += apply_vanished_uids(db, cfg.account_id, st.uid_validity, st.vanished);
+    }
+    for (i in 0..st.changed.len) {
+        imap.FetchItem* ci = &st.changed[i];
+        if (ci.uid > 0) {
+            apply_flag_update(db, email_id_for(cfg.account_id, st.uid_validity, ci.uid), ci, alloc);
+            rep.updated += 1;
+        }
+    }
+
+    // CONDSTORE incremental flag sync when QRESYNC wasn't used on SELECT.
+    if (has_condstore && !has_qresync && prev_modseq > 0 && st.highest_modseq > prev_modseq && last_uid > 0) {
+        mut u8[64] rng_buf = [];
+        string known_range = fmt.bufprint(&mut rng_buf, "1:{}", [fmt.u(last_uid as u64)]);
+        Result<imap.Changes, MailError> ch_res = client.uid_fetch_changes(alloc, known_range, "(UID FLAGS)", prev_modseq);
+        if (ch_res.is_ok()) {
+            imap.Changes ch = ch_res.unwrap();
+            for (i in 0..ch.changed.len) {
+                imap.FetchItem* ci = &ch.changed[i];
+                if (ci.uid > 0) {
+                    apply_flag_update(db, email_id_for(cfg.account_id, st.uid_validity, ci.uid), ci, alloc);
+                    rep.updated += 1;
+                }
+            }
+            if (ch.vanished.len > 0) {
+                rep.vanished += apply_vanished_uids(db, cfg.account_id, st.uid_validity, ch.vanished);
+            }
+        }
+    }
+
+    // Fetch new messages since `last_uid`.
+    mut u32 highest_seen_uid = last_uid;
+    bool may_have_new = st.exists > 0 && (st.uid_next == 0 || st.uid_next > last_uid + 1);
+    if (may_have_new) {
+        mut u8[64] seq_buf = [];
+        mut string fetch_set = "1:*";
+        if (last_uid > 0) {
+            fetch_set = fmt.bufprint(&mut seq_buf, "{}:*", [fmt.u((last_uid + 1) as u64)]);
+        } else if (max_initial > 0 && st.exists > max_initial) {
+            // Limit initial download to the most recent `max_initial` UIDs.
+            Result<u32[], MailError> uids_res = client.uid_search(alloc, "ALL");
+            if (uids_res.is_ok()) {
+                u32[] uids = uids_res.unwrap();
+                if (uids.len > (max_initial as usize)) {
+                    u32 start_uid = uids[uids.len - (max_initial as usize)];
+                    fetch_set = fmt.bufprint(&mut seq_buf, "{}:*", [fmt.u(start_uid as u64)]);
+                }
+            }
+        }
+
+        imap.FetchItem[] items = try client.uid_fetch(alloc, fetch_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])");
+        for (i in 0..items.len) {
+            imap.FetchItem* fi = &items[i];
+            if (fi.uid == 0 || fi.uid <= last_uid) continue;
+
+            Option<string> raw_opt = fi.section("BODY[]");
+            if (raw_opt.is_none()) continue;
+            string raw_rfc = raw_opt.unwrap();
+
+            mime.ParsedMail pm = mime.parse_raw_email(alloc, raw_rfc) catch continue;
+            u64 eid = email_id_for(cfg.account_id, st.uid_validity, fi.uid);
+
+            mut i64 date_u = pm.date_unix;
+            if (date_u == 0) date_u = fi.internal_date;
+
+            mut string subj = pm.subject;
+            if (subj.len == 0) subj = "(No subject)";
+
+            Email email_rec = Email {
+                id: eid,
+                account_id: cfg.account_id,
+                folder: folder,
+                uid: fi.uid,
+                from_addr: pm.from_addr,
+                from_name: pm.from_name,
+                to_addr: pm.to_addr,
+                subject: subj,
+                snippet: pm.snippet,
+                date_unix: date_u,
+                unread: !fi.has_flag("\\Seen"),
+                flagged: fi.has_flag("\\Flagged"),
+                has_attachments: pm.attachments.len > 0,
+            };
+            EmailBody body_rec = EmailBody {
+                email_id: eid,
+                plain_text: pm.plain_text,
+                html_text: pm.html_text,
+            };
+            _ = db.put_email(&email_rec);
+            _ = db.put_body(&body_rec);
+
+            if (fi.uid > highest_seen_uid) {
+                highest_seen_uid = fi.uid;
+            }
+            rep.fetched += 1;
+        }
+    }
+
+    SyncState next_state = SyncState {
+        account_id: cfg.account_id,
+        folder: folder,
+        uid_validity: st.uid_validity,
+        highest_modseq: st.highest_modseq,
+        last_uid: highest_seen_uid,
+        last_sync_unix: time.unix_time().as_secs() as i64,
+    };
+    _ = db.put_sync_state(&next_state);
+
+    _ = client.logout();
+    return ok(rep);
+}
+
+/// Runs one IMAP IDLE wait cycle on `folder`. Returns `true` if server events arrived.
+pub Result<bool, MailError> idle_once(
+    mut Allocator alloc,
+    ImapConfig* cfg,
+    string folder,
+    time.Duration timeout,
+) {
+    mut imap.Client client = try imap.Client.connect(alloc, &cfg.endpoint);
+    defer client.close();
+    try client.login(cfg.auth);
+    _ = try client.select(alloc, folder);
+
+    if (!client.has_capability("IDLE")) {
+        _ = client.logout();
+        return ok(false);
+    }
+
+    try client.idle_start();
+    imap.Event[] wait_evs = try client.idle_wait(alloc, timeout);
+    imap.Event[] done_evs = try client.idle_done(alloc);
+    mut usize extra = 0;
+    Result<imap.Event[], MailError> taken = client.take_events(alloc);
+    if (taken.is_ok()) extra = taken.unwrap().len;
+    _ = client.logout();
+    return ok(wait_evs.len > 0 || done_evs.len > 0 || extra > 0);
+}
+
+// --- Local TCP Mock IMAP Server Integration Test ---
+
+struct MockImapServer {
+    net.TcpListener listener;
+}
+
+void mock_imap_worker(mut void* arg) {
+    mut MockImapServer* srv = arg as mut MockImapServer*;
+    mut net.TcpStream conn = srv.listener.accept() catch return;
+    defer conn.close();
+
+    _ = io.write_str(&mut conn, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] Mock IMAP ready\r\n");
+
+    mut u8[1024] buf = [];
+    while (true) {
+        usize n = conn.read(&mut buf) catch break;
+        if (n == 0) break;
+        string line = str.from_bytes(buf[0..n]);
+
+        Option<str.Pair> sp = str.split_once(str.trim(line), " ");
+        if (sp.is_none()) continue;
+        string tag = sp.unwrap().first;
+        string cmd_upper = sp.unwrap().second;
+
+        mut u8[256] resp_buf = [];
+        if (str.starts_with(cmd_upper, "AUTHENTICATE") || str.starts_with(cmd_upper, "LOGIN")) {
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK LOGIN completed\r\n", [fmt.s(tag)]));
+        } else if (str.starts_with(cmd_upper, "CAPABILITY")) {
+            _ = io.write_str(&mut conn, "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK CAPABILITY completed\r\n", [fmt.s(tag)]));
+        } else if (str.starts_with(cmd_upper, "SELECT")) {
+            _ = io.write_str(&mut conn, "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n* OK [UIDNEXT 11] Next UID\r\n");
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK [READ-WRITE] SELECT completed\r\n", [fmt.s(tag)]));
+        } else if (str.starts_with(cmd_upper, "UID FETCH")) {
+            string msg = "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: Real IMAP Sync\r\n\r\nSynced over TCP!\r\n";
+            mut u8[512] fetch_buf = [];
+            string head = fmt.bufprint(
+                &mut fetch_buf,
+                "* 1 FETCH (UID 10 FLAGS () BODY[] {{{}}}\r\n",
+                [fmt.u(msg.len as u64)],
+            );
+            _ = io.write_str(&mut conn, head);
+            _ = io.write_str(&mut conn, msg);
+            _ = io.write_str(&mut conn, ")\r\n");
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK UID FETCH completed\r\n", [fmt.s(tag)]));
+        } else if (str.starts_with(cmd_upper, "LOGOUT")) {
+            _ = io.write_str(&mut conn, "* BYE Mock IMAP closing\r\n");
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK LOGOUT completed\r\n", [fmt.s(tag)]));
+            break;
+        } else {
+            _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK done\r\n", [fmt.s(tag)]));
+        }
+    }
+}
+
+test "sync_folder syncs message from local mock IMAP server into MailDb" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener listener = net.listen(bind_addr).unwrap();
+    u16 port = listener.local_addr().unwrap().port;
+
+    mut MockImapServer srv = MockImapServer { listener: listener };
+    mut thread.Thread t = thread.spawn(&mut heap, mock_imap_worker, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+
+    ImapConfig cfg = ImapConfig {
+        endpoint: mail.Endpoint {
+            host: "127.0.0.1",
+            port: port,
+            security: mail.Security.Plain,
+            timeout: time.from_secs(5),
+        },
+        auth: mail.Auth.Password { user: "bob", password: "secret" },
+        account_id: 1,
+    };
+
+    SyncReport rep = sync_folder(&mut arena, &cfg, "INBOX", &mut mail_db, 50).unwrap();
+    t.join();
+    srv.listener.close();
+
+    assert_eq(rep.fetched, 1 as u32);
+    assert_eq(rep.uid_validity, 42 as u32);
+
+    u64 eid = email_id_for(1, 42, 10);
+    Email got = mail_db.get_email(eid, &mut arena).unwrap().unwrap();
+    assert_eq(got.subject, "Real IMAP Sync");
+    assert_eq(got.from_addr, "alice@example.com");
+    assert(got.unread);
+
+    EmailBody body = mail_db.get_body(eid, &mut arena).unwrap().unwrap();
+    assert(str.contains(body.plain_text, "Synced over TCP!"));
+
+    SyncState ss = mail_db.get_sync_state(1, "INBOX", &mut arena).unwrap().unwrap();
+    assert_eq(ss.last_uid, 10 as u32);
+    assert_eq(ss.uid_validity, 42 as u32);
+}

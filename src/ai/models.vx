@@ -1,0 +1,448 @@
+module ai.models;
+
+import model.ModelInfo;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.crypto.sha256;
+import std.encoding.hex;
+import std.encoding.url;
+import std.fmt;
+import std.fs;
+import std.http;
+import std.http.client;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.testing;
+import std.thread;
+import std.time;
+
+/// A curated one-click GGUF model preset.
+pub struct ModelPreset {
+    pub string id;
+    pub string label;
+    pub string badge;
+    pub string filename;
+    pub string url;
+    pub string sha256_hex; // empty = skip checksum check
+}
+
+/// Download status codes stored in `atomic<u32>`.
+pub u32 DL_IDLE = 0;
+pub u32 DL_DOWNLOADING = 1;
+pub u32 DL_VERIFYING = 2;
+pub u32 DL_DONE = 3;
+pub u32 DL_CANCELLED = 4;
+pub u32 DL_FAILED = 5;
+
+/// Returns the recommended lightweight GGUF preset verified on embedded llama.cpp.
+pub ModelPreset[1] curated_presets() {
+    return [
+        ModelPreset {
+            id: "qwen3.5-0.8b",
+            label: "Qwen3.5-0.8B (Q4_K_M)",
+            badge: "Lightweight · 508 MB · Fast CPU triage",
+            filename: "Qwen3.5-0.8B-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            sha256_hex: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        },
+    ];
+}
+
+/// Resolves `<data_dir>/models` and ensures the directory exists.
+pub Result<string, io.IoError> models_dir(string data_dir, mut Allocator alloc) {
+    mut StringBuilder sb = builder.create(alloc);
+    errdefer sb.destroy();
+    _ = path.join(&mut sb, data_dir, "models") catch return err(io.IoError.Other);
+    string dir = sb.finish();
+    try fs.make_dir_all(dir);
+    return ok(dir);
+}
+
+/// Validates a GGUF download URL (`https://` or `http://`) and extracts a safe `.gguf` filename.
+pub Option<string> extract_gguf_filename(string raw_url) {
+    string trimmed = str.trim(raw_url);
+    if (!str.starts_with(trimmed, "https://") && !str.starts_with(trimmed, "http://")) {
+        return none();
+    }
+    url.Url parsed = url.parse(trimmed) catch return none();
+    if (parsed.host.len == 0) return none();
+
+    string fname = path.file_name(parsed.path);
+    if (fname.len < 6) return none();
+    if (!str.ends_with(fname, ".gguf") && !str.ends_with(fname, ".GGUF")) {
+        return none();
+    }
+    if (str.contains(fname, "..") || str.contains(fname, "/") || str.contains(fname, "\\")) {
+        return none();
+    }
+    return some(fname);
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file on disk using streaming reads.
+pub Result<string, io.IoError> sha256_file_hex(string file_path, mut Allocator alloc) {
+    mut fs.File f = try fs.open(file_path, fs.Mode.Read);
+    defer f.close();
+
+    mut var h = sha256.create();
+    mut u8[8192] buf = [];
+    while (true) {
+        usize n = try f.read(&mut buf);
+        if (n == 0) break;
+        h.update(buf[0..n]);
+    }
+    sha256.Digest d = h.finish();
+    string hex_str = hex.encode_alloc(alloc, d.bytes) catch return err(io.IoError.Other);
+    return ok(hex_str);
+}
+
+/// Scans `<data_dir>/models` for installed `.gguf` files, marking `active_path` as active.
+pub Result<List<ModelInfo>, io.IoError> scan_local_models(
+    string data_dir,
+    string active_path,
+    mut Allocator alloc,
+) {
+    string dir = try models_dir(data_dir, alloc);
+    mut List<ModelInfo> out = list.create<ModelInfo>(alloc);
+    errdefer out.destroy();
+
+    mut fs.DirIter it = try fs.open_dir(dir);
+    defer it.close();
+
+    while (true) {
+        Option<fs.DirEntry> ent_opt = it.next() catch break;
+        if (ent_opt.is_none()) break;
+        fs.DirEntry ent = ent_opt.unwrap();
+        if (!str.ends_with(ent.name, ".gguf") && !str.ends_with(ent.name, ".GGUF")) {
+            continue;
+        }
+
+        mut StringBuilder pb = builder.create(alloc);
+        _ = path.join(&mut pb, dir, ent.name).expect("join model path");
+        string full_path = pb.finish();
+
+        mut u64 sz = 0;
+        Result<fs.Metadata, io.IoError> meta_res = fs.metadata(full_path);
+        if (meta_res.is_ok()) {
+            sz = meta_res.unwrap().size;
+        }
+
+        mut u8[] name_copy = mem.alloc_slice<u8>(alloc, ent.name.len).expect("oom");
+        _ = bytes.copy(name_copy, str.as_bytes(ent.name));
+
+        _ = out.push(ModelInfo {
+            name: str.from_bytes(name_copy),
+            path: full_path,
+            size_bytes: sz,
+            active: active_path == full_path,
+        });
+    }
+
+    return ok(out);
+}
+
+/// Deletes a local model `.gguf` file from disk.
+pub Status<io.IoError> delete_model(string file_path) {
+    return fs.remove(file_path);
+}
+
+// --- Background GGUF Downloader with Atomic Progress & Cancellation ---
+
+struct DownloadShared {
+    string url;
+    string part_path;
+    string final_path;
+    string expected_sha256;
+    atomic<u64> bytes_done;
+    atomic<u64> total_bytes;
+    atomic<u32> status;
+    atomic<bool> cancel_flag;
+}
+
+struct AtomicProgress : client.Progress {
+    mut DownloadShared* shared;
+}
+
+bool progress(mut AtomicProgress* self, u64 done, Option<u64> total) {
+    self.shared.bytes_done.store(done, MemoryOrder.release);
+    if (total.is_some()) {
+        self.shared.total_bytes.store(total.unwrap(), MemoryOrder.release);
+    }
+    return !self.shared.cancel_flag.load(MemoryOrder.acquire);
+}
+
+void download_worker(mut void* arg) {
+    mut DownloadShared* sh = arg as mut DownloadShared*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut client.Client c = client.create(&mut arena, client.Options {
+        timeout: time.from_secs(30),
+        connect_timeout: time.from_secs(15),
+    });
+    defer c.destroy();
+
+    mut AtomicProgress prog = AtomicProgress { shared: sh };
+    client.DownloadOptions opts = client.DownloadOptions {
+        resume: true,
+        max_bytes: 0,
+        progress: &mut prog,
+    };
+
+    Result<client.Download, client.ClientError> dl_res = c.download(sh.url, sh.part_path, &opts);
+    if (dl_res.is_err()) {
+        if (sh.cancel_flag.load(MemoryOrder.acquire) || client.error_name(dl_res.unwrap_err()) == "Cancelled") {
+            sh.status.store(DL_CANCELLED, MemoryOrder.release);
+        } else {
+            sh.status.store(DL_FAILED, MemoryOrder.release);
+        }
+        return;
+    }
+
+    if (sh.expected_sha256.len > 0) {
+        sh.status.store(DL_VERIFYING, MemoryOrder.release);
+        string actual = sha256_file_hex(sh.part_path, &mut arena) catch {
+            sh.status.store(DL_FAILED, MemoryOrder.release);
+            return;
+        };
+        if (!str.eq_ignore_ascii_case(actual, sh.expected_sha256)) {
+            _ = fs.remove(sh.part_path);
+            sh.status.store(DL_FAILED, MemoryOrder.release);
+            return;
+        }
+    }
+
+    fs.rename(sh.part_path, sh.final_path) catch {
+        sh.status.store(DL_FAILED, MemoryOrder.release);
+        return;
+    };
+
+    sh.status.store(DL_DONE, MemoryOrder.release);
+}
+
+string dup_str(mut Allocator alloc, string s) {
+    if (s.len == 0) return "";
+    mut u8[] b = mem.alloc_slice<u8>(alloc, s.len).expect("oom");
+    _ = bytes.copy(b, str.as_bytes(s));
+    return str.from_bytes(b);
+}
+
+void free_str(mut Allocator alloc, string s) {
+    if (s.len > 0) {
+        mem.free_slice(alloc, @slice(s.ptr as mut u8*, s.len));
+    }
+}
+
+/// Manages a single active background GGUF download with live progress and cancellation.
+pub struct ModelDownloader {
+    mut Allocator alloc;
+    mut DownloadShared? shared;
+    Option<thread.Thread> handle;
+}
+
+pub ModelDownloader create_downloader(mut Allocator alloc) {
+    return ModelDownloader {
+        alloc: alloc,
+        shared: null,
+        handle: none(),
+    };
+}
+
+void cleanup_finished(mut ModelDownloader* self) {
+    if (self.handle.is_some()) {
+        mut thread.Thread th = self.handle.take().unwrap();
+        th.join();
+    }
+    if (mut DownloadShared* sh = self.shared) {
+        free_str(self.alloc, sh.url);
+        free_str(self.alloc, sh.part_path);
+        free_str(self.alloc, sh.final_path);
+        free_str(self.alloc, sh.expected_sha256);
+        mem.destroy(self.alloc, sh);
+        self.shared = null;
+    }
+}
+
+/// Starts downloading `raw_url` into `<data_dir>/models/<filename>.gguf` on a background thread.
+pub bool start_download(
+    mut ModelDownloader* self,
+    string data_dir,
+    string raw_url,
+    string expected_sha256,
+) {
+    if (self.is_active()) return false;
+    cleanup_finished(self);
+
+    Option<string> fname_opt = extract_gguf_filename(raw_url);
+    if (fname_opt.is_none()) return false;
+    string fname = fname_opt.unwrap();
+
+    mut ArenaAllocator tmp = ArenaAllocator { child: self.alloc };
+    defer tmp.destroy();
+    string dir = models_dir(data_dir, &mut tmp) catch return false;
+
+    mut StringBuilder final_sb = builder.create(&mut tmp);
+    _ = path.join(&mut final_sb, dir, fname) catch return false;
+    string final_p = final_sb.finish();
+
+    mut StringBuilder part_sb = builder.create(&mut tmp);
+    _ = part_sb.append(final_p);
+    _ = part_sb.append(".part");
+    string part_p = part_sb.finish();
+
+    mut DownloadShared* sh = mem.create<DownloadShared>(self.alloc) catch return false;
+    sh.url = dup_str(self.alloc, str.trim(raw_url));
+    sh.part_path = dup_str(self.alloc, part_p);
+    sh.final_path = dup_str(self.alloc, final_p);
+    sh.expected_sha256 = dup_str(self.alloc, str.trim(expected_sha256));
+    sh.bytes_done.store(0, MemoryOrder.relaxed);
+    sh.total_bytes.store(0, MemoryOrder.relaxed);
+    sh.status.store(DL_DOWNLOADING, MemoryOrder.relaxed);
+    sh.cancel_flag.store(false, MemoryOrder.relaxed);
+
+    thread.Thread th = thread.spawn(self.alloc, download_worker, sh as mut void*) catch {
+        free_str(self.alloc, sh.url);
+        free_str(self.alloc, sh.part_path);
+        free_str(self.alloc, sh.final_path);
+        free_str(self.alloc, sh.expected_sha256);
+        mem.destroy(self.alloc, sh);
+        return false;
+    };
+
+    self.shared = sh;
+    self.handle = some(th);
+    return true;
+}
+
+pub bool is_active(ModelDownloader* self) {
+    if (DownloadShared* sh = self.shared) {
+        u32 st = sh.status.load(MemoryOrder.acquire);
+        return st == DL_DOWNLOADING || st == DL_VERIFYING;
+    }
+    return false;
+}
+
+pub u32 status(ModelDownloader* self) {
+    if (DownloadShared* sh = self.shared) {
+        return sh.status.load(MemoryOrder.acquire);
+    }
+    return DL_IDLE;
+}
+
+pub u64 bytes_done(ModelDownloader* self) {
+    if (DownloadShared* sh = self.shared) {
+        return sh.bytes_done.load(MemoryOrder.acquire);
+    }
+    return 0;
+}
+
+pub u64 total_bytes(ModelDownloader* self) {
+    if (DownloadShared* sh = self.shared) {
+        return sh.total_bytes.load(MemoryOrder.acquire);
+    }
+    return 0;
+}
+
+pub void cancel(ModelDownloader* self) {
+    if (DownloadShared* sh = self.shared) {
+        sh.cancel_flag.store(true, MemoryOrder.release);
+    }
+}
+
+pub void destroy(mut ModelDownloader* self) {
+    cancel(self);
+    cleanup_finished(self);
+}
+
+// --- Tests ---
+
+test "extract_gguf_filename validates URLs and rejects unsafe paths" {
+    assert_eq(
+        extract_gguf_filename("https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/model.Q4_K_M.gguf").unwrap(),
+        "model.Q4_K_M.gguf"
+    );
+    assert(extract_gguf_filename("ftp://example.com/model.gguf").is_none());
+    assert(extract_gguf_filename("https://example.com/model.bin").is_none());
+    assert(extract_gguf_filename("not-a-url").is_none());
+}
+
+struct MockGgufServer {
+    net.TcpListener listener;
+}
+
+void mock_gguf_worker(mut void* arg) {
+    mut MockGgufServer* srv = arg as mut MockGgufServer*;
+    mut net.TcpStream conn = srv.listener.accept() catch return;
+    defer conn.close();
+
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    _ = http.read_request(&mut arena, &mut conn, http.default_limits()) catch return;
+
+    string payload = "GGUF_MOCK_WEIGHTS_1234567890";
+    mut u8[256] hdr_buf = [];
+    string resp = fmt.bufprint(
+        &mut hdr_buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        [fmt.u(payload.len as u64), fmt.s(payload)],
+    );
+    _ = io.write_str(&mut conn, resp);
+}
+
+test "ModelDownloader streams GGUF, verifies SHA-256, renames atomically, and scans/deletes" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-models").unwrap();
+    defer tmp.cleanup();
+
+    string payload = "GGUF_MOCK_WEIGHTS_1234567890";
+    sha256.Digest d = sha256.hash(str.as_bytes(payload));
+    string expected_sha = hex.encode_alloc(&mut arena, d.bytes).unwrap();
+
+    net.SocketAddr bind_addr = net.socket_addr(net.localhost_v4(), 0);
+    mut net.TcpListener listener = net.listen(bind_addr).unwrap();
+    u16 port = listener.local_addr().unwrap().port;
+
+    mut MockGgufServer srv = MockGgufServer { listener: listener };
+    mut thread.Thread t = thread.spawn(&mut heap, mock_gguf_worker, (&mut srv) as mut void*).unwrap();
+
+    mut ModelDownloader dl = create_downloader(&mut heap);
+    defer dl.destroy();
+
+    string url = fmt.format(&mut arena, "http://127.0.0.1:{}/tiny-test.gguf", [fmt.u(port as u64)]).unwrap();
+    bool started = dl.start_download(tmp.path(), url, expected_sha);
+    assert(started);
+
+    mut usize spins = 0;
+    while (dl.is_active() && spins < 200) {
+        time.sleep(time.from_ms(10));
+        spins += 1;
+    }
+    t.join();
+    srv.listener.close();
+
+    assert_eq(dl.status(), DL_DONE);
+    assert_eq(dl.bytes_done(), payload.len as u64);
+
+    mut List<ModelInfo> found = scan_local_models(tmp.path(), "", &mut arena).unwrap();
+    assert_eq(found.len(), 1 as usize);
+    assert_eq(found.items()[0].name, "tiny-test.gguf");
+    assert_eq(found.items()[0].size_bytes, payload.len as u64);
+
+    delete_model(found.items()[0].path).unwrap();
+    mut List<ModelInfo> after = scan_local_models(tmp.path(), "", &mut arena).unwrap();
+    assert_eq(after.len(), 0 as usize);
+}
