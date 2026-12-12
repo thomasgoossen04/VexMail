@@ -1,0 +1,194 @@
+/// What a reply, reply-all or forward starts with: recipients, subject, quoted text and threading headers.
+module reply;
+
+import mail.Address;
+import mail.MailError;
+import mail.address;
+import mime;
+import model.Email;
+import model.MessageHeaders;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+
+pub enum ReplyKind {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+pub struct Prefill {
+    pub string to;
+    pub string cc;
+    pub string subject;
+    /// The original, to go below what the user writes.
+    pub string quote;
+    pub string in_reply_to;
+    pub string references;
+}
+
+Address[] parse(mut Allocator alloc, string text) {
+    Address[] mut none_found;
+    if (str.trim(text).len == 0) return none_found;
+    Result<Address[], MailError> parsed = address.parse_list(alloc, text);
+    if (parsed.is_err()) return none_found;
+    return parsed.unwrap();
+}
+
+bool listed(Address[] items, string addr) {
+    for (i in 0..items.len) {
+        if (str.eq_ignore_ascii_case(items[i].addr, addr)) return true;
+    }
+    return false;
+}
+
+string prefixed_subject(mut Allocator alloc, string prefix, string subject) {
+    if (subject.len >= prefix.len && str.eq_ignore_ascii_case(str.slice(subject, 0, prefix.len), prefix)) {
+        return subject;
+    }
+    return fmt.format(alloc, "{} {}", [fmt.s(prefix), fmt.s(subject)]) ?? subject;
+}
+
+string quoted_lines(mut Allocator alloc, string body) {
+    mut StringBuilder sb = builder.create(alloc);
+    mut str.SplitIter lines = str.split(str.trim_end(body), "\n");
+    while (true) {
+        Option<string> next = lines.next();
+        if (next.is_none()) break;
+        string line = str.trim_end(next.unwrap());
+        if (str.starts_with(line, ">")) {
+            _ = sb.append(">");
+        } else {
+            _ = sb.append("> ");
+        }
+        _ = sb.append(line);
+        _ = sb.append_byte('\n');
+    }
+    return sb.finish();
+}
+
+/// Builds the start of a response to `email`. `own_addr` is the account replying, which reply-all leaves
+/// out; `date_text` describes when the original was sent.
+pub Prefill prefill(
+    mut Allocator alloc,
+    ReplyKind kind,
+    Email* email,
+    MessageHeaders* headers,
+    string body,
+    string own_addr,
+    string date_text,
+) {
+    mut string sender = email.from_addr;
+    if (email.from_name.len > 0) {
+        Address[] one = [Address { name: email.from_name, addr: email.from_addr }];
+        sender = mime.join_addresses(alloc, one);
+    }
+    mut string all_to = headers.to_all;
+    if (all_to.len == 0) all_to = email.to_addr;
+
+    mut Prefill out = Prefill {};
+    match (kind) {
+        ReplyKind.Forward => {
+            out.subject = prefixed_subject(alloc, "Fwd:", email.subject);
+            out.quote = fmt.format(
+                alloc,
+                "---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n\n{}",
+                [fmt.s(sender), fmt.s(date_text), fmt.s(email.subject), fmt.s(all_to), fmt.s(body)],
+            ) ?? body;
+            return out;
+        }
+        else => {}
+    }
+
+    out.subject = prefixed_subject(alloc, "Re:", email.subject);
+    out.quote = fmt.format(
+        alloc,
+        "On {}, {} wrote:\n{}",
+        [fmt.s(date_text), fmt.s(sender), fmt.s(quoted_lines(alloc, body))],
+    ) ?? "";
+    out.in_reply_to = headers.message_id;
+    if (headers.message_id.len > 0) {
+        mut StringBuilder refs = builder.create(alloc);
+        if (headers.references.len > 0) {
+            _ = refs.append(str.trim(headers.references));
+            _ = refs.append_byte(' ');
+        }
+        _ = refs.append_byte('<');
+        _ = refs.append(headers.message_id);
+        _ = refs.append_byte('>');
+        out.references = refs.finish();
+    }
+
+    // Replying to something we sent continues the conversation with its recipients.
+    bool own = str.eq_ignore_ascii_case(email.from_addr, own_addr);
+    mut string to = sender;
+    if (headers.reply_to.len > 0) to = headers.reply_to;
+    if (own) to = all_to;
+    out.to = to;
+
+    match (kind) {
+        ReplyKind.ReplyAll => {
+            Address[] direct = parse(alloc, to);
+            mut List<Address> others = list.create<Address>(alloc);
+            string[2] sources = [all_to, headers.cc_all];
+            for (s in 0..sources.len) {
+                Address[] found = parse(alloc, sources[s]);
+                for (i in 0..found.len) {
+                    if (str.eq_ignore_ascii_case(found[i].addr, own_addr)) continue;
+                    if (listed(direct, found[i].addr) || listed(others.items(), found[i].addr)) continue;
+                    _ = others.push(found[i]);
+                }
+            }
+            Address[] cc = others.items();
+            out.cc = mime.join_addresses(alloc, cc);
+        }
+        else => {}
+    }
+    return out;
+}
+
+test "reply, reply-all and forward prefill recipients, subject, quote and threading" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    Email email = Email {
+        id: 1, account_id: 1, folder: "INBOX", uid: 1,
+        from_addr: "ann@example.com", from_name: "Ann", to_addr: "me@zee.nl",
+        subject: "Lunch", snippet: "", date_unix: 0, unread: false, flagged: false, has_attachments: false,
+    };
+    MessageHeaders headers = MessageHeaders {
+        email_id: 1,
+        message_id: "m2@example.com",
+        references: "<m1@example.com>",
+        to_all: "me@zee.nl, bob@example.com",
+        cc_all: "\"Cee\" <cee@example.com>, ann@example.com",
+        reply_to: "",
+    };
+
+    Prefill one = prefill(&mut arena, ReplyKind.Reply, &email, &headers, "Friday?\n> older", "me@zee.nl", "1 May");
+    assert_eq(one.to, "\"Ann\" <ann@example.com>");
+    assert_eq(one.cc, "");
+    assert_eq(one.subject, "Re: Lunch");
+    assert_eq(one.quote, "On 1 May, \"Ann\" <ann@example.com> wrote:\n> Friday?\n>> older\n");
+    assert_eq(one.in_reply_to, "m2@example.com");
+    assert_eq(one.references, "<m1@example.com> <m2@example.com>");
+
+    // Everyone once, without ourselves or the person already in To.
+    Prefill all = prefill(&mut arena, ReplyKind.ReplyAll, &email, &headers, "x", "ME@zee.nl", "1 May");
+    assert_eq(all.cc, "bob@example.com, \"Cee\" <cee@example.com>");
+
+    Prefill fwd = prefill(&mut arena, ReplyKind.Forward, &email, &headers, "Friday?", "me@zee.nl", "1 May");
+    assert_eq(fwd.to, "");
+    assert_eq(fwd.subject, "Fwd: Lunch");
+    assert_eq(fwd.in_reply_to, "");
+    assert(str.contains(fwd.quote, "From: \"Ann\" <ann@example.com>"));
+    assert(str.ends_with(fwd.quote, "Friday?"));
+}

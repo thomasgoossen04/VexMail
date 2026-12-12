@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Build llama.cpp as static libraries and bundle them into a single shared libai_bridge
+# Build llama.cpp and the bridge as static libraries, linked into the VexMail executable
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -39,7 +39,7 @@ endif()
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../vendor/llama.cpp" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp")
 
-add_library(ai_bridge SHARED
+add_library(ai_bridge STATIC
     ai_bridge/ai_bridge.cpp
 )
 
@@ -47,15 +47,41 @@ target_include_directories(ai_bridge PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/ai_bridge"
 )
 
-target_link_libraries(ai_bridge PRIVATE llama)
+target_link_libraries(ai_bridge PUBLIC llama)
 
-if(WIN32)
-    set_target_properties(ai_bridge PROPERTIES
-        PREFIX ""
-        IMPORT_PREFIX "lib"
-        WINDOWS_EXPORT_ALL_SYMBOLS ON
-    )
-    if(MINGW)
-        target_link_options(ai_bridge PRIVATE "-Wl,--export-all-symbols")
+# vmm links the program, not CMake: write what it needs to `link.flags` (`[cpp] link_file` in vmm.toml).
+# Order matters to single-pass linkers: each library before the ones it uses.
+set(LINK_LINES "$<TARGET_FILE:ai_bridge>" "$<TARGET_FILE:llama>" "$<TARGET_FILE:ggml>" "$<TARGET_FILE:ggml-cpu>")
+foreach(backend ggml-vulkan ggml-metal ggml-blas)
+    if(TARGET ${backend})
+        list(APPEND LINK_LINES "$<TARGET_FILE:${backend}>")
+    endif()
+endforeach()
+list(APPEND LINK_LINES "$<TARGET_FILE:ggml-base>")
+
+# System libraries: present on every user's machine, not shipped with VexMail.
+if(TARGET ggml-vulkan)
+    list(APPEND LINK_LINES "${Vulkan_LIBRARIES}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # The system loader is built against the build machine's (newer) glibc than a release targets;
+        # its own dependencies resolve on the user's machine.
+        list(APPEND LINK_LINES "-Wl,--allow-shlib-undefined")
     endif()
 endif()
+if(APPLE)
+    list(APPEND LINK_LINES "-framework Foundation" "-framework Metal" "-framework MetalKit")
+    if(TARGET ggml-blas)
+        list(APPEND LINK_LINES "-framework Accelerate")
+    endif()
+endif()
+if(WIN32)
+    list(APPEND LINK_LINES "-ladvapi32")
+endif()
+
+if(DEFINED ENV{CI})
+    # Release binaries ship without the debug info of the statically linked C++ runtime.
+    list(APPEND LINK_LINES "-s")
+endif()
+
+string(REPLACE ";" "\n" LINK_TEXT "${LINK_LINES}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/link.flags" CONTENT "${LINK_TEXT}\n")

@@ -1,0 +1,242 @@
+/// The parts of the reading pane that show what a message carries: its HTML body and its attachments.
+module views.message_body;
+
+import app.shell as os_shell;
+import attachments;
+import model.AttachmentList;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import store.db.MailDb;
+import ui;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.style.Visual;
+import ui.theme.Theme;
+import uic.icons;
+import uic.icons.LucideIcon;
+import uic.webview;
+import uic.webview.WebviewOptions;
+
+pub u32 ACT_OPEN_LINK = 100;
+pub u32 ACT_TOGGLE_PLAIN = 101;
+pub u32 ACT_TOGGLE_IMAGES = 102;
+pub u32 ACT_OPEN_BROWSER = 103;
+pub u32 ACT_SAVE_ATTACHMENT = 104;
+pub u32 ACT_OPEN_ATTACHMENT = 105;
+pub u32 ACT_FETCH_ATTACHMENTS = 106;
+
+/// Height of the HTML frame in webmail; it scrolls inside.
+f32 WEB_FRAME_HEIGHT = 620.0;
+
+/// `source` with its `cid:` image references replaced by the stored attachment bytes.
+pub string inline_images(mut Allocator alloc, mut MailDb* mail_db, u64 email_id, string source) {
+    if (!str.contains(source, "cid:")) return source;
+    Option<AttachmentList> found = mail_db.get_attachment_list(email_id, alloc) ?? none<AttachmentList>();
+    if (found.is_none()) return source;
+    AttachmentList rec = found.unwrap();
+    mut string out = source;
+    for (i in 0..rec.items.len) {
+        if (rec.items[i].content_id.len == 0) continue;
+        Option<u8[]> data = mail_db.get_attachment_data(email_id, i, alloc) ?? none<u8[]>();
+        if (data.is_some()) {
+            out = attachments.inline_image(alloc, out, rec.items[i].content_id, rec.items[i].content_type, data.unwrap());
+        }
+    }
+    return out;
+}
+
+mut Element* small_button(LucideIcon icon, string label, Action act, Theme* t) {
+    return ui.row()
+        .height(26.0)
+        .padding_xy(9.0, 0.0)
+        .gap(5.0)
+        .align_center()
+        .background(t.control)
+        .hover(Visual.new().with_background(t.control_hover))
+        .border(1.0, t.border)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .on_click_action(act)
+        .children([
+            icons.lucide_styled(icon, 12.5, t.text_muted, 2.0).shrink(0.0),
+            ui.label(label).text_size(11.5).text_color(t.text).selectable(false).shrink(0.0),
+        ]);
+}
+
+/// The controls above an HTML message: formatted or plain text, remote images, full view in a browser.
+pub mut Element* render_body_controls(bool show_plain, bool images, bool web_mode, Theme* t) {
+    mut string view_label = "Plain text";
+    if (show_plain) view_label = "Formatted";
+    mut Element* row = ui.row().full_width().gap(8.0).align_center();
+    _ = row.child(small_button(LucideIcon.FileText, view_label, Action { kind: ACT_TOGGLE_PLAIN }, t));
+    _ = row.child(ui.spacer());
+    // Remote images appear where the renderer draws images: webmail, and desktop with the `html` feature.
+    if (!show_plain && (web_mode || webview.full_html())) {
+        mut string images_label = "Load remote images";
+        if (images) images_label = "Block remote images";
+        _ = row.child(small_button(LucideIcon.Image, images_label, Action { kind: ACT_TOGGLE_IMAGES }, t));
+    }
+    if (!web_mode) {
+        mut u64 with_images = 0;
+        if (images) with_images = 1;
+        _ = row.child(small_button(LucideIcon.ExternalLink, "Open in browser", Action { kind: ACT_OPEN_BROWSER, data: with_images }, t));
+    }
+    return row;
+}
+
+/// The HTML body: a sandboxed frame in webmail, litehtml on desktop. `source` has its inline images filled in.
+pub mut Element* render_html_body(string source, bool images) {
+    return webview.webview("mail-html-body", source, WebviewOptions {
+        height: WEB_FRAME_HEIGHT,
+        remote_content: images,
+        link_action: ACT_OPEN_LINK,
+    });
+}
+
+string format_size(mut Cx* cx, u64 size) {
+    if (size >= 1024 * 1024) {
+        return cx.fmt("{:.1} MB", [fmt.f((size as f64) / (1024.0 * 1024.0))]);
+    }
+    if (size >= 1024) return cx.fmt("{} KB", [fmt.u(size / 1024)]);
+    return cx.fmt("{} B", [fmt.u(size)]);
+}
+
+/// The attachment list of a message, or `none` when it has none to show.
+pub Option<mut Element*> render_attachments(
+    mut MailDb* mail_db,
+    u64 email_id,
+    bool has_attachments,
+    bool web_mode,
+    mut Cx* cx,
+    Theme* t,
+) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+
+    mut Element* column = ui.column()
+        .full_width()
+        .gap(6.0)
+        .padding(12.0)
+        .background(t.panel)
+        .border(1.0, t.border)
+        .rounded(8.0);
+
+    Option<AttachmentList> found = mail_db.get_attachment_list(email_id, &mut tmp) ?? none<AttachmentList>();
+    if (found.is_none()) {
+        // Cached before attachments were stored: offer to fetch them.
+        if (!has_attachments) return none();
+        _ = column.child(
+            ui.row().full_width().gap(8.0).align_center().children([
+                ui.label("This message has attachments that are not on this device yet.")
+                    .text_size(12.0).text_color(t.text_muted).grow(1.0).min_width(0.0).truncate().selectable(false),
+                small_button(LucideIcon.Download, "Download from server", Action { kind: ACT_FETCH_ATTACHMENTS }, t),
+            ])
+        );
+        return some(column);
+    }
+
+    AttachmentList rec = found.unwrap();
+    mut usize shown = 0;
+    for (i in 0..rec.items.len) {
+        // Inline images belong to the body, not to the list of files.
+        if (rec.items[i].content_id.len > 0) continue;
+        shown += 1;
+        string name = cx.fmt("{}", [fmt.s(rec.items[i].filename)]);
+        mut Element* row = ui.row().full_width().gap(8.0).align_center();
+        _ = row.child(icons.lucide_styled(LucideIcon.Paperclip, 13.0, t.text_muted, 2.0).shrink(0.0));
+        _ = row.child(ui.label(name).text_size(12.5).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false));
+        _ = row.child(ui.label(format_size(cx, rec.items[i].size)).text_size(11.5).text_color(t.text_muted).shrink(0.0).selectable(false));
+        if (web_mode) {
+            string url = cx.fmt("/attachment?m={}&i={}", [fmt.u(email_id), fmt.u(i as u64)]);
+            _ = row.child(
+                ui.row().height(26.0).padding_xy(9.0, 0.0).gap(5.0).align_center().shrink(0.0)
+                    .background(t.control).border(1.0, t.border).rounded(6.0).selectable(false)
+                    .download_href(url)
+                    .children([
+                        icons.lucide_styled(LucideIcon.Download, 12.5, t.text_muted, 2.0).shrink(0.0),
+                        ui.label("Download").text_size(11.5).text_color(t.text).selectable(false).shrink(0.0),
+                    ])
+            );
+        } else {
+            if (attachments.can_open(rec.items[i].filename)) {
+                _ = row.child(small_button(LucideIcon.ExternalLink, "Open", Action { kind: ACT_OPEN_ATTACHMENT, data: i as u64 }, t));
+            }
+            _ = row.child(small_button(LucideIcon.Download, "Save", Action { kind: ACT_SAVE_ATTACHMENT, data: i as u64 }, t));
+        }
+        _ = column.child(row);
+    }
+    if (shown == 0) return none();
+    return some(column);
+}
+
+/// Opens a web address in the default browser.
+pub bool open_external(string url) {
+    return os_shell.open_url(url).is_ok();
+}
+
+/// Writes the message as a sandboxed page under `data_dir` and opens it in the browser.
+pub bool open_in_browser(
+    mut MailDb* mail_db,
+    u64 email_id,
+    string data_dir,
+    string subject,
+    string source,
+    bool remote_images,
+) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+
+    string body = inline_images(&mut tmp, mail_db, email_id, source);
+    string page = webview.standalone_page(&mut tmp, subject, body, remote_images);
+
+    mut StringBuilder dir = builder.create(&mut tmp);
+    _ = path.join(&mut dir, data_dir, "view");
+    string view_dir = dir.finish();
+    if (fs.make_dir_all(view_dir).is_err()) return false;
+    mut StringBuilder file = builder.create(&mut tmp);
+    _ = path.join(&mut file, view_dir, "message.html");
+    string target = file.finish();
+    if (fs.write_file_atomic(target, str.as_bytes(page)).is_err()) return false;
+    // The page holds mail content: owner read and write only.
+    _ = fs.set_permissions(target, 0x180);
+    return open_external(target);
+}
+
+/// Saves attachment `index` to the download folder, optionally opening it. Returns a status message
+/// allocated in `alloc`.
+pub string save_attachment(
+    mut Allocator alloc,
+    mut MailDb* mail_db,
+    u64 email_id,
+    usize index,
+    string data_dir,
+    bool open,
+) {
+    Option<AttachmentList> found = mail_db.get_attachment_list(email_id, alloc) ?? none<AttachmentList>();
+    if (found.is_none() || index >= found.unwrap().items.len) return "Attachment not found";
+    string name = found.unwrap().items[index].filename;
+    Option<u8[]> data = mail_db.get_attachment_data(email_id, index, alloc) ?? none<u8[]>();
+    if (data.is_none()) return "Attachment not found";
+
+    string dir = attachments.download_dir(alloc, data_dir);
+    Option<string> saved = attachments.save(alloc, dir, name, data.unwrap());
+    if (saved.is_none()) return "Could not save attachment";
+    if (open && attachments.can_open(saved.unwrap())) {
+        if (open_external(saved.unwrap())) return "Opened attachment";
+    }
+    return fmt.format(alloc, "Saved to {}", [fmt.s(saved.unwrap())]) ?? "Attachment saved";
+}

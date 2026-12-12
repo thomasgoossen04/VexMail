@@ -11,7 +11,6 @@ import ai.scorer.AiError;
 import ai.scorer.MockScorer;
 import ai.scorer.ScoreInput;
 import ai.scorer.ScoreOutput;
-import mail;
 import model;
 import model.Account;
 import model.ModelInfo;
@@ -32,8 +31,6 @@ import std.time;
 import store.db.MailDb;
 import store.settings;
 import store.settings.SettingsStore;
-import sync.imap as sync_imap;
-import sync.outbox as sync_outbox;
 import triage.worker.WorkerConfig;
 import ui;
 import ui.color.Color;
@@ -162,6 +159,7 @@ bool sender_list_add(mut SenderListEditor* self, string raw, mut Allocator alloc
 pub struct AccountSettingsState {
     pub usize active_tab;
     pub usize default_inbox_idx;
+    pub usize refresh_idx;
     pub usize theme_mode_idx;
     pub usize theme_preset_idx;
     pub bool theme_dirty;
@@ -250,6 +248,21 @@ string idx_to_sec(usize idx) {
     return "tls";
 }
 
+/// Minutes offered for the automatic mail check; 0 is off.
+u32 refresh_minutes(usize idx) {
+    u32[5] choices = [0, 1, 5, 15, 30];
+    if (idx < choices.len) return choices[idx];
+    return 1;
+}
+
+usize refresh_to_idx(u32 minutes) {
+    for (i in 0..(5 as usize)) {
+        // A hand-edited value shows as the next longer choice.
+        if (minutes <= refresh_minutes(i)) return i;
+    }
+    return 4;
+}
+
 usize default_inbox_to_idx(string s) {
     if (str.eq_ignore_ascii_case(s, "feed")) return 1;
     if (str.eq_ignore_ascii_case(s, "screener")) return 2;
@@ -331,6 +344,7 @@ pub AccountSettingsState create(mut Allocator alloc, SettingsStore* st) {
     return AccountSettingsState {
         active_tab: TAB_GENERAL,
         default_inbox_idx: default_inbox_to_idx(st.value.default_inbox),
+        refresh_idx: refresh_to_idx(st.value.auto_refresh_minutes),
         theme_mode_idx: theme_mgr.mode_to_idx(st.value.theme),
         theme_preset_idx: theme_mgr.preset_to_idx(st.value.theme_preset),
         theme_dirty: false,
@@ -699,6 +713,10 @@ pub bool save(
     }
 
     st.value.default_inbox = idx_to_default_inbox(self.default_inbox_idx);
+    // Keep a hand-edited interval unless another choice was picked.
+    if (refresh_to_idx(st.value.auto_refresh_minutes) != self.refresh_idx) {
+        st.value.auto_refresh_minutes = refresh_minutes(self.refresh_idx);
+    }
     st.value.theme = theme_mgr.idx_to_mode(self.theme_mode_idx);
     st.value.theme_preset = theme_mgr.idx_to_preset(self.theme_preset_idx);
 
@@ -952,52 +970,6 @@ pub void run_test_screening(mut AccountSettingsState* self, SettingsStore* st, m
     self.test_score_is_err = false;
 }
 
-/// Builds an `ImapConfig` from `acct` + decrypted/env password, or `none` if IMAP host is not configured.
-pub Option<sync_imap.ImapConfig> build_imap_config(
-    Account* acct,
-    string config_dir,
-    mut Allocator alloc,
-) {
-    if (acct.imap_host.len == 0) return none();
-    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
-    mut string user = acct.username;
-    if (user.len == 0) user = acct.email;
-    return some(sync_imap.ImapConfig {
-        endpoint: mail.Endpoint {
-            host: acct.imap_host,
-            port: acct.imap_port,
-            security: settings.parse_security(acct.imap_security),
-            timeout: time.from_secs(20),
-        },
-        auth: mail.Auth.Password { user: user, password: pw },
-        account_id: acct.id,
-    });
-}
-
-/// Builds an `SmtpConfig` from `acct` + decrypted/env password, or `none` if SMTP host is not configured.
-pub Option<sync_outbox.SmtpConfig> build_smtp_config(
-    Account* acct,
-    string config_dir,
-    mut Allocator alloc,
-) {
-    if (acct.smtp_host.len == 0) return none();
-    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
-    mut string user = acct.username;
-    if (user.len == 0) user = acct.email;
-    return some(sync_outbox.SmtpConfig {
-        endpoint: mail.Endpoint {
-            host: acct.smtp_host,
-            port: acct.smtp_port,
-            security: settings.parse_security(acct.smtp_security),
-            timeout: time.from_secs(20),
-        },
-        auth: mail.Auth.Password { user: user, password: pw },
-        from_name: acct.name,
-        from_addr: acct.email,
-        ehlo_domain: "vexmail.local",
-    });
-}
-
 mut Element* settings_btn(
     LucideIcon icon,
     string label,
@@ -1213,6 +1185,14 @@ mut Element* render_general_page(mut AccountSettingsState* self, bool system_dar
         *dirty = true;
     }
 
+    string[5] refresh_labels = ["Off", "1 min", "5 min", "15 min", "30 min"];
+    mut Element* refresh_seg = navigation.segmented("cfg-auto-refresh", refresh_labels, self.refresh_idx);
+    Option<usize> refresh_sel = refresh_seg.selected();
+    if (refresh_sel.is_some() && refresh_sel.unwrap() != self.refresh_idx) {
+        self.refresh_idx = refresh_sel.unwrap();
+        *dirty = true;
+    }
+
     mut bool theme_changed = false;
     mut Element* appearance = render_appearance_picker(
         "cfg-theme",
@@ -1346,6 +1326,11 @@ mut Element* render_general_page(mut AccountSettingsState* self, bool system_dar
                 "Default Startup Inbox",
                 "Which smart inbox is selected automatically when VexMail opens.",
                 inbox_seg,
+            ),
+            inputs.field(
+                "Check for New Mail",
+                "How often VexMail syncs and retries the Outbox on its own.",
+                refresh_seg,
             ),
             card.separator(),
             ui.column().full_width().gap(8.0).children([

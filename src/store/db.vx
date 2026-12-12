@@ -2,9 +2,20 @@ module store.db;
 
 import model.Account;
 import model.AiScore;
+import model.Attachment;
+import model.AttachmentBlob;
+import model.AttachmentInfo;
+import model.AttachmentList;
 import model.Email;
 import model.EmailBody;
+import model.LOCAL_ID_BIT;
+import model.MessageHeaders;
+import model.OutboxExtra;
 import model.OutboxItem;
+import model.OutgoingFile;
+import model.PendingAppend;
+import model.RemoteLocation;
+import model.RemoteOp;
 import model.ScoreState;
 import model.SyncState;
 import model.UserOverride;
@@ -19,10 +30,13 @@ import std.mem.Allocator;
 import std.mem.arena_allocator.ArenaAllocator;
 import std.mem.heap_allocator.HeapAllocator;
 import std.string as str;
+import std.sync;
 import web.table;
 
 pub struct MailDb {
     table.Store store;
+    /// Held for the length of each call: the UI, sync and triage threads share the store.
+    sync.Lock lock;
     table.Table<Account> accounts;
     table.Table<Email> emails;
     table.Table<EmailBody> bodies;
@@ -30,11 +44,19 @@ pub struct MailDb {
     table.Table<UserOverride> overrides;
     table.Table<SyncState> sync_state;
     table.Table<OutboxItem> outbox;
+    table.Table<AttachmentList> attachment_meta;
+    table.Table<AttachmentBlob> attachment_data;
+    table.Table<MessageHeaders> headers;
+    table.Table<RemoteLocation> locations;
+    table.Table<RemoteOp> ops;
+    table.Table<OutboxExtra> outbox_extra;
+    table.Table<PendingAppend> appends;
 }
 
-MailDb wrap_store(table.Store st) {
+MailDb wrap_store(table.Store st, sync.Lock lock) {
     return MailDb {
         store: st,
+        lock: lock,
         accounts: table.define<Account>("accounts"),
         emails: table.define<Email>("emails"),
         bodies: table.define<EmailBody>("bodies"),
@@ -42,24 +64,34 @@ MailDb wrap_store(table.Store st) {
         overrides: table.define<UserOverride>("overrides"),
         sync_state: table.define<SyncState>("sync_state"),
         outbox: table.define<OutboxItem>("outbox"),
+        attachment_meta: table.define<AttachmentList>("attachment_meta"),
+        attachment_data: table.define<AttachmentBlob>("attachment_data"),
+        headers: table.define<MessageHeaders>("headers"),
+        locations: table.define<RemoteLocation>("locations"),
+        ops: table.define<RemoteOp>("ops"),
+        outbox_extra: table.define<OutboxExtra>("outbox_extra"),
+        appends: table.define<PendingAppend>("appends"),
     };
 }
 
 /// Opens a persistent `MailDb` backed by `web.table` (`std.kv` + `std.pack`) at `path`.
 pub Result<MailDb, kv.KvError> open(mut Allocator alloc, string path) {
     table.Store st = try table.open(alloc, path);
-    return ok(wrap_store(st));
+    sync.Lock lock = sync.create_lock(alloc).expect("mail database lock");
+    return ok(wrap_store(st, lock));
 }
 
 /// Opens an in-memory `MailDb` (ideal for unit tests).
 pub Result<MailDb, kv.KvError> open_memory(mut Allocator alloc) {
     table.Store st = try table.open_memory(alloc);
-    return ok(wrap_store(st));
+    sync.Lock lock = sync.create_lock(alloc).expect("mail database lock");
+    return ok(wrap_store(st, lock));
 }
 
 /// Closes the underlying `web.table.Store`.
 pub void close(mut MailDb* self) {
     self.store.close();
+    self.lock.destroy();
 }
 
 string clone_str(mut Allocator alloc, string s) {
@@ -160,6 +192,8 @@ OutboxItem clone_outbox(mut Allocator alloc, OutboxItem* item) {
 // --- Accounts ---
 
 pub Status<table.TxError> put_account(mut MailDb* self, Account* acct) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.accounts, acct.id, acct);
@@ -167,6 +201,8 @@ pub Status<table.TxError> put_account(mut MailDb* self, Account* acct) {
 }
 
 pub Result<Option<Account>, table.TxError> get_account(mut MailDb* self, u64 id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<Account> found = try tx.get_u64(self.accounts, id);
@@ -178,6 +214,8 @@ pub Result<Option<Account>, table.TxError> get_account(mut MailDb* self, u64 id,
 }
 
 pub Result<List<Account>, table.TxError> list_accounts(mut MailDb* self, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Account[] rows = try tx.list(self.accounts);
@@ -190,6 +228,8 @@ pub Result<List<Account>, table.TxError> list_accounts(mut MailDb* self, mut All
 }
 
 pub Status<table.TxError> delete_account(mut MailDb* self, u64 id) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.del_u64(self.accounts, id);
@@ -202,13 +242,29 @@ pub Status<table.TxError> delete_account(mut MailDb* self, u64 id) {
             try tx.del_u64(self.bodies, eid);
             try tx.del_u64(self.scores, eid);
             try tx.del_u64(self.overrides, eid);
+            try del_attachments(self, &mut tx, eid);
+            try tx.del_u64(self.headers, eid);
         }
+    }
+
+    RemoteOp[] op_rows = try tx.list(self.ops);
+    for (i in 0..op_rows.len) {
+        if (op_rows[i].account_id == id) try tx.del_u64(self.ops, op_rows[i].email_id);
+    }
+    RemoteLocation[] loc_rows = try tx.list(self.locations);
+    for (i in 0..loc_rows.len) {
+        if (loc_rows[i].account_id == id) try tx.del_u64(self.locations, loc_rows[i].email_id);
+    }
+    PendingAppend[] append_rows = try tx.list(self.appends);
+    for (i in 0..append_rows.len) {
+        if (append_rows[i].account_id == id) try tx.del_u64(self.appends, append_rows[i].id);
     }
 
     OutboxItem[] ob_rows = try tx.list(self.outbox);
     for (i in 0..ob_rows.len) {
         if (ob_rows[i].account_id == id) {
             try tx.del_u64(self.outbox, ob_rows[i].id);
+            try tx.del_u64(self.outbox_extra, ob_rows[i].id);
         }
     }
 
@@ -227,6 +283,8 @@ pub Status<table.TxError> delete_account(mut MailDb* self, u64 id) {
 // --- Emails ---
 
 pub Status<table.TxError> put_email(mut MailDb* self, Email* email) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.emails, email.id, email);
@@ -234,6 +292,8 @@ pub Status<table.TxError> put_email(mut MailDb* self, Email* email) {
 }
 
 pub Result<Option<Email>, table.TxError> get_email(mut MailDb* self, u64 id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<Email> found = try tx.get_u64(self.emails, id);
@@ -245,6 +305,8 @@ pub Result<Option<Email>, table.TxError> get_email(mut MailDb* self, u64 id, mut
 }
 
 pub Result<List<Email>, table.TxError> list_emails(mut MailDb* self, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Email[] rows = try tx.list(self.emails);
@@ -256,19 +318,541 @@ pub Result<List<Email>, table.TxError> list_emails(mut MailDb* self, mut Allocat
     return ok(out);
 }
 
-pub Status<table.TxError> delete_email(mut MailDb* self, u64 id) {
-    mut table.Tx tx = try table.begin(&mut self.store);
-    defer tx.destroy();
+Status<table.TxError> del_email_rows(MailDb* self, mut table.Tx* tx, u64 id) {
     try tx.del_u64(self.emails, id);
     try tx.del_u64(self.bodies, id);
     try tx.del_u64(self.scores, id);
     try tx.del_u64(self.overrides, id);
+    try del_attachments(self, tx, id);
+    try tx.del_u64(self.headers, id);
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, id);
+    if (queued.is_none()) try tx.del_u64(self.locations, id);
+    return Status.Ok;
+}
+
+pub Status<table.TxError> delete_email(mut MailDb* self, u64 id) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try del_email_rows(self, &mut tx, id);
     return tx.commit();
+}
+
+/// Deletes several messages in one transaction.
+pub Status<table.TxError> delete_emails(mut MailDb* self, u64[] ids) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..ids.len) {
+        try del_email_rows(self, &mut tx, ids[i]);
+    }
+    return tx.commit();
+}
+
+/// Saves several messages in one transaction.
+pub Status<table.TxError> put_emails(mut MailDb* self, Email[] emails) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..emails.len) {
+        try tx.put_u64(self.emails, emails[i].id, &emails[i]);
+    }
+    return tx.commit();
+}
+
+/// Sets a message's read and starred state in one step, so a concurrent move to another folder is kept.
+/// Returns whether anything changed.
+pub Result<bool, table.TxError> update_flags(mut MailDb* self, u64 id, bool unread, bool flagged) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, id);
+    if (queued.is_some() && queued.unwrap().flags_dirty) return ok(false);
+    Option<Email> found = try tx.get_u64(self.emails, id);
+    if (found.is_none()) return ok(false);
+    mut Email e = found.unwrap();
+    if (e.unread == unread && e.flagged == flagged) return ok(false);
+    e.unread = unread;
+    e.flagged = flagged;
+    try tx.put_u64(self.emails, id, &e);
+    try tx.commit();
+    return ok(true);
+}
+
+// --- Changes to make on the server ---
+
+/// Whether changes to `email` belong on a server: its account has IMAP set up.
+Result<bool, table.TxError> on_server(MailDb* self, mut table.Tx* tx, u64 account_id) {
+    Option<Account> acct = try tx.get_u64(self.accounts, account_id);
+    return ok(acct.is_some() && acct.unwrap().imap_host.len > 0);
+}
+
+/// The queued change for a message, creating it (and noting where the message is) if there is none.
+Result<Option<RemoteOp>, table.TxError> op_for(MailDb* self, mut table.Tx* tx, Email* email) {
+    if (!try on_server(self, tx, email.account_id)) return ok(none<RemoteOp>());
+    Option<RemoteLocation> known = try tx.get_u64(self.locations, email.id);
+    if (known.is_none()) {
+        // A copy VexMail made itself has no place on the server until it was appended there.
+        if ((email.id & LOCAL_ID_BIT) != 0) return ok(none<RemoteOp>());
+        RemoteLocation at = RemoteLocation {
+            email_id: email.id,
+            account_id: email.account_id,
+            folder: "INBOX",
+            uid: email.uid,
+            uid_validity: ((email.id >> 32) & 0xFFFF) as u32,
+        };
+        try tx.put_u64(self.locations, email.id, &at);
+    }
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, email.id);
+    mut RemoteOp op = queued.unwrap_or(RemoteOp { email_id: email.id, account_id: email.account_id });
+    op.generation += 1;
+    op.attempts = 0;
+    return ok(some(op));
+}
+
+/// Saves messages the user changed and queues the same change for the server, in one transaction.
+pub Status<table.TxError> user_update(mut MailDb* self, Email[] emails, bool flags, bool folder) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..emails.len) {
+        try tx.put_u64(self.emails, emails[i].id, &emails[i]);
+        Option<RemoteOp> found = try op_for(self, &mut tx, &emails[i]);
+        if (found.is_none()) continue;
+        mut RemoteOp op = found.unwrap();
+        if (flags) {
+            op.flags_dirty = true;
+            op.seen = !emails[i].unread;
+            op.flagged = emails[i].flagged;
+        }
+        if (folder) op.move_to = emails[i].folder;
+        try tx.put_u64(self.ops, op.email_id, &op);
+    }
+    return tx.commit();
+}
+
+/// Deletes messages for good, here and (queued) on the server.
+pub Status<table.TxError> user_delete(mut MailDb* self, u64[] ids) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..ids.len) {
+        Option<Email> found = try tx.get_u64(self.emails, ids[i]);
+        if (found.is_some()) {
+            Email e = found.unwrap();
+            Option<RemoteOp> queued = try op_for(self, &mut tx, &e);
+            if (queued.is_some()) {
+                mut RemoteOp op = queued.unwrap();
+                op.delete = true;
+                try tx.put_u64(self.ops, op.email_id, &op);
+            }
+        }
+        try del_email_rows(self, &mut tx, ids[i]);
+    }
+    return tx.commit();
+}
+
+/// The queued changes of one account.
+pub Result<List<RemoteOp>, table.TxError> list_ops(mut MailDb* self, u64 account_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    RemoteOp[] rows = try tx.list(self.ops);
+    mut List<RemoteOp> out = list.create<RemoteOp>(alloc);
+    for (i in 0..rows.len) {
+        if (rows[i].account_id != account_id) continue;
+        mut RemoteOp op = rows[i];
+        op.move_to = clone_str(alloc, rows[i].move_to);
+        out.push(op) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+/// Forgets a change that reached the server, unless the message was changed again meanwhile.
+pub Status<table.TxError> finish_op(mut MailDb* self, u64 email_id, u32 generation) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, email_id);
+    if (queued.is_none() || queued.unwrap().generation != generation) return Status.Ok;
+    try tx.del_u64(self.ops, email_id);
+    Option<Email> still = try tx.get_u64(self.emails, email_id);
+    if (still.is_none()) try tx.del_u64(self.locations, email_id);
+    return tx.commit();
+}
+
+/// Counts a change the server refused, giving up after `limit` tries.
+pub Status<table.TxError> fail_op(mut MailDb* self, u64 email_id, u32 generation, u32 limit) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, email_id);
+    if (queued.is_none() || queued.unwrap().generation != generation) return Status.Ok;
+    mut RemoteOp op = queued.unwrap();
+    op.attempts += 1;
+    if (op.attempts >= limit) {
+        try tx.del_u64(self.ops, email_id);
+    } else {
+        try tx.put_u64(self.ops, email_id, &op);
+    }
+    return tx.commit();
+}
+
+pub Result<Option<RemoteLocation>, table.TxError> get_location(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<RemoteLocation> found = try tx.get_u64(self.locations, email_id);
+    if (found.is_none()) return ok(none<RemoteLocation>());
+    mut RemoteLocation at = found.unwrap();
+    at.folder = clone_str(alloc, at.folder);
+    return ok(some(at));
+}
+
+pub Status<table.TxError> put_location(mut MailDb* self, RemoteLocation* at) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.locations, at.email_id, at);
+    return tx.commit();
+}
+
+/// A message that came back to INBOX has a new UID and so a new id: carries everything known about it
+/// over to `new_id`.
+pub Status<table.TxError> rekey_email(mut MailDb* self, u64 old_id, u64 new_id, u32 new_uid) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<Email> email = try tx.get_u64(self.emails, old_id);
+    if (email.is_some()) {
+        mut Email e = email.unwrap();
+        e.id = new_id;
+        e.uid = new_uid;
+        try tx.put_u64(self.emails, new_id, &e);
+    }
+    Option<EmailBody> body = try tx.get_u64(self.bodies, old_id);
+    if (body.is_some()) {
+        mut EmailBody b = body.unwrap();
+        b.email_id = new_id;
+        try tx.put_u64(self.bodies, new_id, &b);
+    }
+    Option<AiScore> score = try tx.get_u64(self.scores, old_id);
+    if (score.is_some()) {
+        mut AiScore sc = score.unwrap();
+        sc.email_id = new_id;
+        try tx.put_u64(self.scores, new_id, &sc);
+    }
+    Option<UserOverride> override_ = try tx.get_u64(self.overrides, old_id);
+    if (override_.is_some()) {
+        mut UserOverride ov = override_.unwrap();
+        ov.email_id = new_id;
+        try tx.put_u64(self.overrides, new_id, &ov);
+    }
+    Option<MessageHeaders> headers = try tx.get_u64(self.headers, old_id);
+    if (headers.is_some()) {
+        mut MessageHeaders h = headers.unwrap();
+        h.email_id = new_id;
+        try tx.put_u64(self.headers, new_id, &h);
+    }
+    Option<AttachmentList> files = try tx.get_u64(self.attachment_meta, old_id);
+    if (files.is_some()) {
+        mut AttachmentList rec = files.unwrap();
+        for (i in 0..rec.items.len) {
+            mut u8[64] from_buf = [];
+            mut u8[64] to_buf = [];
+            Option<AttachmentBlob> blob = try tx.get(self.attachment_data, attachment_key(&mut from_buf, old_id, i));
+            if (blob.is_none()) continue;
+            AttachmentBlob copy = blob.unwrap();
+            try tx.put(self.attachment_data, attachment_key(&mut to_buf, new_id, i), &copy);
+        }
+        rec.email_id = new_id;
+        try tx.put_u64(self.attachment_meta, new_id, &rec);
+    }
+    Option<RemoteOp> queued = try tx.get_u64(self.ops, old_id);
+    if (queued.is_some()) {
+        mut RemoteOp op = queued.unwrap();
+        op.email_id = new_id;
+        try tx.put_u64(self.ops, new_id, &op);
+        try tx.del_u64(self.ops, old_id);
+    }
+    try tx.del_u64(self.locations, old_id);
+    try del_email_rows(self, &mut tx, old_id);
+    return tx.commit();
+}
+
+/// A cached message the server holds in INBOX.
+pub struct CachedMessage {
+    pub u64 id;
+    pub u32 uid;
+    /// Still shown in the inbox here (not moved to Archive or Trash).
+    pub bool in_inbox;
+    /// A change to it has not reached the server yet.
+    pub bool pending;
+    pub bool has_headers;
+}
+
+/// What is cached of an account's INBOX, for comparing with the server.
+pub Result<List<CachedMessage>, table.TxError> inbox_cache(mut MailDb* self, u64 account_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Email[] rows = try tx.list(self.emails);
+    mut List<CachedMessage> out = list.create<CachedMessage>(alloc);
+    for (i in 0..rows.len) {
+        if (rows[i].account_id != account_id || (rows[i].id & LOCAL_ID_BIT) != 0) continue;
+        u64 id = rows[i].id;
+        Option<RemoteLocation> at = try tx.get_u64(self.locations, id);
+        if (at.is_some() && at.unwrap().folder != "INBOX") continue;
+        bool in_inbox = rows[i].folder != "Archive" && rows[i].folder != "Trash";
+        u32 uid = rows[i].uid;
+        Option<RemoteOp> op = try tx.get_u64(self.ops, id);
+        Option<MessageHeaders> headers = try tx.get_u64(self.headers, id);
+        out.push(CachedMessage {
+            id: id,
+            uid: uid,
+            in_inbox: in_inbox,
+            pending: op.is_some(),
+            has_headers: headers.is_some(),
+        }) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+// --- Headers, queued files and Sent copies ---
+
+pub Status<table.TxError> put_headers(mut MailDb* self, MessageHeaders* headers) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.headers, headers.email_id, headers);
+    return tx.commit();
+}
+
+pub Result<Option<MessageHeaders>, table.TxError> get_headers(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<MessageHeaders> found = try tx.get_u64(self.headers, email_id);
+    if (found.is_none()) return ok(none<MessageHeaders>());
+    MessageHeaders h = found.unwrap();
+    return ok(some(MessageHeaders {
+        email_id: h.email_id,
+        message_id: clone_str(alloc, h.message_id),
+        references: clone_str(alloc, h.references),
+        to_all: clone_str(alloc, h.to_all),
+        cc_all: clone_str(alloc, h.cc_all),
+        reply_to: clone_str(alloc, h.reply_to),
+    }));
+}
+
+/// Queues a message with its blind copies, threading headers and files.
+pub Status<table.TxError> queue_message(mut MailDb* self, OutboxItem* item, OutboxExtra* extra) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.outbox, item.id, item);
+    try tx.put_u64(self.outbox_extra, item.id, extra);
+    return tx.commit();
+}
+
+pub Result<Option<OutboxExtra>, table.TxError> get_outbox_extra(mut MailDb* self, u64 id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<OutboxExtra> found = try tx.get_u64(self.outbox_extra, id);
+    if (found.is_none()) return ok(none<OutboxExtra>());
+    OutboxExtra x = found.unwrap();
+    // Allocating nothing fails, so empty lists and files are left as empty slices.
+    mut OutgoingFile[] files;
+    if (x.files.len > 0) {
+        files = mem.alloc_slice<OutgoingFile>(alloc, x.files.len) catch return err(table.TxError.OutOfMemory);
+    }
+    for (i in 0..x.files.len) {
+        mut u8[] data;
+        if (x.files[i].data.len > 0) {
+            data = mem.alloc_slice<u8>(alloc, x.files[i].data.len) catch return err(table.TxError.OutOfMemory);
+        }
+        _ = bytes.copy(data, x.files[i].data);
+        files[i] = OutgoingFile {
+            filename: clone_str(alloc, x.files[i].filename),
+            content_type: clone_str(alloc, x.files[i].content_type),
+            data: data,
+        };
+    }
+    return ok(some(OutboxExtra {
+        outbox_id: x.outbox_id,
+        bcc_addr: clone_str(alloc, x.bcc_addr),
+        in_reply_to: clone_str(alloc, x.in_reply_to),
+        references: clone_str(alloc, x.references),
+        files: files,
+    }));
+}
+
+pub Status<table.TxError> put_append(mut MailDb* self, PendingAppend* pending) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.put_u64(self.appends, pending.id, pending);
+    return tx.commit();
+}
+
+pub Result<List<PendingAppend>, table.TxError> list_appends(mut MailDb* self, u64 account_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    PendingAppend[] rows = try tx.list(self.appends);
+    mut List<PendingAppend> out = list.create<PendingAppend>(alloc);
+    for (i in 0..rows.len) {
+        if (rows[i].account_id != account_id) continue;
+        mut PendingAppend a = rows[i];
+        a.message = clone_str(alloc, rows[i].message);
+        out.push(a) catch return err(table.TxError.OutOfMemory);
+    }
+    return ok(out);
+}
+
+pub Status<table.TxError> delete_append(mut MailDb* self, u64 id) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try tx.del_u64(self.appends, id);
+    return tx.commit();
+}
+
+// --- Attachments ---
+
+string attachment_key(mut u8[] buf, u64 email_id, usize index) {
+    return fmt.bufprint(buf, "{}:{}", [fmt.u(email_id), fmt.u(index as u64)]);
+}
+
+Status<table.TxError> del_attachments(MailDb* self, mut table.Tx* tx, u64 email_id) {
+    Option<AttachmentList> found = try tx.get_u64(self.attachment_meta, email_id);
+    if (found.is_none()) return Status.Ok;
+    usize count = found.unwrap().items.len;
+    for (i in 0..count) {
+        mut u8[64] key_buf = [];
+        try tx.del(self.attachment_data, attachment_key(&mut key_buf, email_id, i));
+    }
+    try tx.del_u64(self.attachment_meta, email_id);
+    return Status.Ok;
+}
+
+/// Replaces the stored attachments of a message.
+pub Status<table.TxError> put_attachments(
+    mut MailDb* self,
+    u64 email_id,
+    Attachment[] items,
+    mut Allocator alloc,
+) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut AttachmentInfo[] infos;
+    if (items.len > 0) {
+        infos = mem.alloc_slice<AttachmentInfo>(alloc, items.len)
+            catch return Status.Err { error: table.TxError.OutOfMemory };
+    }
+    defer if (infos.len > 0) mem.free_slice(alloc, infos);
+
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    try del_attachments(self, &mut tx, email_id);
+    for (i in 0..items.len) {
+        infos[i] = AttachmentInfo {
+            filename: items[i].filename,
+            content_type: items[i].content_type,
+            content_id: items[i].content_id,
+            size: items[i].data.len as u64,
+        };
+        AttachmentBlob blob = AttachmentBlob { data: items[i].data };
+        mut u8[64] key_buf = [];
+        try tx.put(self.attachment_data, attachment_key(&mut key_buf, email_id, i), &blob);
+    }
+    AttachmentList rec = AttachmentList { email_id: email_id, items: infos };
+    try tx.put_u64(self.attachment_meta, email_id, &rec);
+    return tx.commit();
+}
+
+/// Names and sizes of a message's stored attachments; `none` if they were never downloaded.
+pub Result<Option<AttachmentList>, table.TxError> get_attachment_list(
+    mut MailDb* self,
+    u64 email_id,
+    mut Allocator alloc,
+) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<AttachmentList> found = try tx.get_u64(self.attachment_meta, email_id);
+    if (found.is_none()) {
+        return ok(none<AttachmentList>());
+    }
+    AttachmentList rec = found.unwrap();
+    mut AttachmentInfo[] infos;
+    if (rec.items.len > 0) {
+        infos = mem.alloc_slice<AttachmentInfo>(alloc, rec.items.len) catch return err(table.TxError.OutOfMemory);
+    }
+    for (i in 0..rec.items.len) {
+        infos[i] = AttachmentInfo {
+            filename: clone_str(alloc, rec.items[i].filename),
+            content_type: clone_str(alloc, rec.items[i].content_type),
+            content_id: clone_str(alloc, rec.items[i].content_id),
+            size: rec.items[i].size,
+        };
+    }
+    return ok(some(AttachmentList { email_id: email_id, items: infos }));
+}
+
+pub Result<Option<u8[]>, table.TxError> get_attachment_data(
+    mut MailDb* self,
+    u64 email_id,
+    usize index,
+    mut Allocator alloc,
+) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut u8[64] key_buf = [];
+    string key = attachment_key(&mut key_buf, email_id, index);
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    Option<AttachmentBlob> found = try tx.get(self.attachment_data, key);
+    if (found.is_none()) {
+        return ok(none<u8[]>());
+    }
+    AttachmentBlob blob = found.unwrap();
+    mut u8[] copy;
+    if (blob.data.len > 0) {
+        copy = mem.alloc_slice<u8>(alloc, blob.data.len) catch return err(table.TxError.OutOfMemory);
+    }
+    _ = bytes.copy(copy, blob.data);
+    u8[] view = copy;
+    return ok(some(view));
 }
 
 // --- Bodies ---
 
 pub Status<table.TxError> put_body(mut MailDb* self, EmailBody* body) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.bodies, body.email_id, body);
@@ -276,6 +860,8 @@ pub Status<table.TxError> put_body(mut MailDb* self, EmailBody* body) {
 }
 
 pub Result<Option<EmailBody>, table.TxError> get_body(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<EmailBody> found = try tx.get_u64(self.bodies, email_id);
@@ -289,6 +875,8 @@ pub Result<Option<EmailBody>, table.TxError> get_body(mut MailDb* self, u64 emai
 // --- AI Scores ---
 
 pub Status<table.TxError> put_score(mut MailDb* self, AiScore* score) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.scores, score.email_id, score);
@@ -296,6 +884,8 @@ pub Status<table.TxError> put_score(mut MailDb* self, AiScore* score) {
 }
 
 pub Result<Option<AiScore>, table.TxError> get_score(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<AiScore> found = try tx.get_u64(self.scores, email_id);
@@ -309,6 +899,8 @@ pub Result<Option<AiScore>, table.TxError> get_score(mut MailDb* self, u64 email
 // --- User Overrides ---
 
 pub Status<table.TxError> put_override(mut MailDb* self, UserOverride* ov) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.overrides, ov.email_id, ov);
@@ -316,6 +908,8 @@ pub Status<table.TxError> put_override(mut MailDb* self, UserOverride* ov) {
 }
 
 pub Result<Option<UserOverride>, table.TxError> get_override(mut MailDb* self, u64 email_id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<UserOverride> found = try tx.get_u64(self.overrides, email_id);
@@ -327,9 +921,35 @@ pub Result<Option<UserOverride>, table.TxError> get_override(mut MailDb* self, u
 }
 
 pub Status<table.TxError> delete_override(mut MailDb* self, u64 email_id) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.del_u64(self.overrides, email_id);
+    return tx.commit();
+}
+
+/// Saves several bucket overrides in one transaction.
+pub Status<table.TxError> put_overrides(mut MailDb* self, UserOverride[] items) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..items.len) {
+        try tx.put_u64(self.overrides, items[i].email_id, &items[i]);
+    }
+    return tx.commit();
+}
+
+/// Removes several bucket overrides in one transaction.
+pub Status<table.TxError> delete_overrides(mut MailDb* self, u64[] ids) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    mut table.Tx tx = try table.begin(&mut self.store);
+    defer tx.destroy();
+    for (i in 0..ids.len) {
+        try tx.del_u64(self.overrides, ids[i]);
+    }
     return tx.commit();
 }
 
@@ -340,6 +960,8 @@ string sync_key(mut u8[] buf, u64 account_id, string folder) {
 }
 
 pub Status<table.TxError> put_sync_state(mut MailDb* self, SyncState* st) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut u8[256] key_buf = [];
     string key = sync_key(&mut key_buf, st.account_id, st.folder);
     mut table.Tx tx = try table.begin(&mut self.store);
@@ -354,6 +976,8 @@ pub Result<Option<SyncState>, table.TxError> get_sync_state(
     string folder,
     mut Allocator alloc,
 ) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut u8[256] key_buf = [];
     string key = sync_key(&mut key_buf, account_id, folder);
     mut table.Tx tx = try table.begin(&mut self.store);
@@ -369,6 +993,8 @@ pub Result<Option<SyncState>, table.TxError> get_sync_state(
 // --- Outbox ---
 
 pub Status<table.TxError> put_outbox(mut MailDb* self, OutboxItem* item) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.put_u64(self.outbox, item.id, item);
@@ -376,6 +1002,8 @@ pub Status<table.TxError> put_outbox(mut MailDb* self, OutboxItem* item) {
 }
 
 pub Result<Option<OutboxItem>, table.TxError> get_outbox(mut MailDb* self, u64 id, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     Option<OutboxItem> found = try tx.get_u64(self.outbox, id);
@@ -387,6 +1015,8 @@ pub Result<Option<OutboxItem>, table.TxError> get_outbox(mut MailDb* self, u64 i
 }
 
 pub Result<List<OutboxItem>, table.TxError> list_outbox(mut MailDb* self, mut Allocator alloc) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     OutboxItem[] rows = try tx.list(self.outbox);
@@ -399,9 +1029,12 @@ pub Result<List<OutboxItem>, table.TxError> list_outbox(mut MailDb* self, mut Al
 }
 
 pub Status<table.TxError> delete_outbox(mut MailDb* self, u64 id) {
+    self.lock.lock();
+    defer self.lock.unlock();
     mut table.Tx tx = try table.begin(&mut self.store);
     defer tx.destroy();
     try tx.del_u64(self.outbox, id);
+    try tx.del_u64(self.outbox_extra, id);
     return tx.commit();
 }
 
@@ -591,4 +1224,67 @@ test "web.table MailDb CRUD across all 6 tables" {
     assert(a1_mail_after.is_none());
     Option<Email> a2_mail_after = db.get_email(201, &mut arena).unwrap();
     assert(a2_mail_after.is_some());
+}
+
+test "attachments round trip, batch delete cascades" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut MailDb db = open_memory(&mut heap).unwrap();
+    defer db.close();
+
+    // Larger than a kv page, to exercise overflow storage.
+    mut u8[] big = mem.alloc_slice<u8>(&mut arena, 300_000).unwrap();
+    bytes.fill(big, 'x');
+    Attachment[2] items = [
+        Attachment { filename: "a.bin", content_type: "application/octet-stream", content_id: "", data: big },
+        Attachment { filename: "b.txt", content_type: "text/plain", content_id: "c1", data: str.as_bytes("hello") },
+    ];
+    db.put_attachments(7, items, &mut arena).unwrap();
+
+    AttachmentList got = db.get_attachment_list(7, &mut arena).unwrap().unwrap();
+    assert_eq(got.items.len, 2 as usize);
+    assert_eq(got.items[0].size, 300_000 as u64);
+    assert_eq(got.items[1].content_id, "c1");
+    u8[] data = db.get_attachment_data(7, 0, &mut arena).unwrap().unwrap();
+    assert_eq(data.len, 300_000 as usize);
+
+    u64[1] ids = [7];
+    db.delete_emails(ids).unwrap();
+    Option<AttachmentList> meta_after = db.get_attachment_list(7, &mut arena).unwrap();
+    Option<u8[]> data_after = db.get_attachment_data(7, 1, &mut arena).unwrap();
+    assert(meta_after.is_none());
+    assert(data_after.is_none());
+}
+
+test "a queued message without files keeps its blind copy and threading" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut MailDb db = open_memory(&mut heap).unwrap();
+    defer db.close();
+
+    OutboxItem item = OutboxItem {
+        id: 3, account_id: 1, to_addr: "a@b.nl", cc_addr: "", subject: "s", body_text: "b",
+        created_at: 1, attempts: 0, last_error: "",
+    };
+    OutboxExtra extra = OutboxExtra { outbox_id: 3, bcc_addr: "c@d.nl", in_reply_to: "m@x" };
+    db.queue_message(&item, &extra).unwrap();
+    OutboxExtra got = db.get_outbox_extra(3, &mut arena).unwrap().unwrap();
+    assert_eq(got.bcc_addr, "c@d.nl");
+    assert_eq(got.in_reply_to, "m@x");
+    assert_eq(got.files.len, 0 as usize);
+
+    // An empty file is still an attachment.
+    OutgoingFile[1] empty = [OutgoingFile { filename: "empty.txt", content_type: "text/plain" }];
+    OutboxExtra with_file = OutboxExtra { outbox_id: 3, files: empty };
+    db.queue_message(&item, &with_file).unwrap();
+    OutboxExtra back = db.get_outbox_extra(3, &mut arena).unwrap().unwrap();
+    assert_eq(back.files.len, 1 as usize);
+
+    Attachment[1] stored = [Attachment { filename: "e", content_type: "text/plain", content_id: "" }];
+    db.put_attachments(9, stored, &mut arena).unwrap();
+    u8[] data = db.get_attachment_data(9, 0, &mut arena).unwrap().unwrap();
+    assert_eq(data.len, 0 as usize);
 }

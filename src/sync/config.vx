@@ -1,0 +1,56 @@
+module sync.config;
+
+import mail;
+import model.Account;
+import std.core.*;
+import std.mem.Allocator;
+import std.time;
+import store.settings;
+import sync.imap as sync_imap;
+import sync.outbox as sync_outbox;
+
+/// Builds an `ImapConfig` from `acct` + decrypted/env password, or `none` if IMAP host is not configured.
+pub Option<sync_imap.ImapConfig> build_imap_config(
+    Account* acct,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    if (acct.imap_host.len == 0) return none();
+    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
+    mut string user = acct.username;
+    if (user.len == 0) user = acct.email;
+    return some(sync_imap.ImapConfig {
+        endpoint: mail.Endpoint {
+            host: acct.imap_host,
+            port: acct.imap_port,
+            security: settings.parse_security(acct.imap_security),
+            timeout: time.from_secs(20),
+        },
+        auth: mail.Auth.Password { user: user, password: pw },
+        account_id: acct.id,
+    });
+}
+
+/// Builds an `SmtpConfig` from `acct` + decrypted/env password, or `none` if SMTP host is not configured.
+pub Option<sync_outbox.SmtpConfig> build_smtp_config(
+    Account* acct,
+    string config_dir,
+    mut Allocator alloc,
+) {
+    if (acct.smtp_host.len == 0) return none();
+    string pw = settings.decrypt_account_password(config_dir, acct.password_enc, alloc) ?? "";
+    mut string user = acct.username;
+    if (user.len == 0) user = acct.email;
+    return some(sync_outbox.SmtpConfig {
+        endpoint: mail.Endpoint {
+            host: acct.smtp_host,
+            port: acct.smtp_port,
+            security: settings.parse_security(acct.smtp_security),
+            timeout: time.from_secs(20),
+        },
+        auth: mail.Auth.Password { user: user, password: pw },
+        from_name: acct.name,
+        from_addr: acct.email,
+        ehlo_domain: "vexmail.local",
+    });
+}

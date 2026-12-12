@@ -27,7 +27,6 @@ Section "Install"
     SetOutPath "$INSTDIR"
     File "VexMail.exe"
     File "VexMail-cli.exe"
-    File "ai_bridge.dll"
     File "vexmail.ico"
     WriteUninstaller "$INSTDIR\uninstall.exe"
 

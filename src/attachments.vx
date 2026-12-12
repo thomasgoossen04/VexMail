@@ -1,0 +1,164 @@
+module attachments;
+
+import std.core.*;
+import std.encoding.base64;
+import std.fmt;
+import std.fs;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.testing;
+
+/// A file name that is safe to create in a directory: no separators or control characters, not hidden,
+/// bounded in length. Sender-supplied names must go through this.
+pub string safe_filename(mut Allocator alloc, string name) {
+    mut StringBuilder sb = builder.create(alloc);
+    for (i in 0..name.len) {
+        u8 c = name[i];
+        bool bad = c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?'
+            || c == '"' || c == '<' || c == '>' || c == '|';
+        if (sb.len() == 0 && (c == '.' || c == ' ')) continue;
+        if (bad) {
+            _ = sb.append_byte('_');
+        } else {
+            _ = sb.append_byte(c);
+        }
+    }
+    mut string out = sb.finish();
+    if (out.len > 180) {
+        // Keep the extension, which decides how the file is opened.
+        string ext = path.extension(out);
+        mut usize cut = 160;
+        while (cut > 0 && (out[cut] & 0xC0) == 0x80) {
+            cut -= 1;
+        }
+        if (ext.len > 0 && ext.len < 16) {
+            out = fmt.format(alloc, "{}.{}", [fmt.s(str.slice(out, 0, cut)), fmt.s(ext)]) ?? "attachment";
+        } else {
+            out = str.slice(out, 0, cut);
+        }
+    }
+    if (out.len == 0) return "attachment";
+    return out;
+}
+
+/// Whether opening the file with the system's default application is harmless. Anything that could be
+/// executed (scripts, desktop entries, installers, HTML) can only be saved.
+pub bool can_open(string filename) {
+    string ext = path.extension(filename);
+    string[14] allowed = [
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "csv", "docx", "xlsx", "pptx", "odt", "ods",
+    ];
+    for (i in 0..allowed.len) {
+        if (str.eq_ignore_ascii_case(ext, allowed[i])) return true;
+    }
+    return false;
+}
+
+string join(mut Allocator alloc, string dir, string file) {
+    mut StringBuilder sb = builder.create(alloc);
+    _ = path.join(&mut sb, dir, file);
+    return sb.finish();
+}
+
+/// The user's download folder (`~/Downloads`), or `fallback` when there is no home directory.
+pub string download_dir(mut Allocator alloc, string fallback) {
+    Option<string> home = os.home_dir();
+    if (home.is_none()) return fallback;
+    return join(alloc, home.unwrap(), "Downloads");
+}
+
+/// Writes `data` into `dir` under a safe version of `filename`, never replacing an existing file.
+/// Returns the path written.
+pub Option<string> save(mut Allocator alloc, string dir, string filename, u8[] data) {
+    if (fs.make_dir_all(dir).is_err()) return none();
+    string name = safe_filename(alloc, filename);
+    string ext = path.extension(name);
+    mut string stem = name;
+    if (ext.len > 0) stem = str.slice(name, 0, name.len - ext.len - 1);
+
+    mut string target = join(alloc, dir, name);
+    mut u32 n = 1;
+    while (fs.exists(target)) {
+        if (n > 999) return none();
+        mut string next = "";
+        if (ext.len > 0) {
+            next = fmt.format(alloc, "{} ({}).{}", [fmt.s(stem), fmt.u(n as u64), fmt.s(ext)]) ?? "";
+        } else {
+            next = fmt.format(alloc, "{} ({})", [fmt.s(stem), fmt.u(n as u64)]) ?? "";
+        }
+        target = join(alloc, dir, next);
+        n += 1;
+    }
+    if (fs.write_file(target, data).is_err()) return none();
+    return some(target);
+}
+
+/// `html` with every `cid:<content_id>` reference replaced by a `data:` URI of the image.
+/// Non-image parts are never inlined.
+pub string inline_image(
+    mut Allocator alloc,
+    string html,
+    string content_id,
+    string content_type,
+    u8[] data,
+) {
+    if (content_id.len == 0 || !str.starts_with(content_type, "image/")) return html;
+    string needle = fmt.format(alloc, "cid:{}", [fmt.s(content_id)]) ?? "";
+    if (needle.len == 0 || !str.contains(html, needle)) return html;
+    string encoded = base64.encode_alloc(alloc, data, base64.Variant.Standard) catch return html;
+
+    mut StringBuilder sb = builder.create(alloc);
+    mut string rest = html;
+    while (true) {
+        Option<usize> at = str.find(rest, needle);
+        if (at.is_none()) break;
+        _ = sb.append(str.slice(rest, 0, at.unwrap()));
+        _ = sb.append("data:");
+        _ = sb.append(content_type);
+        _ = sb.append(";base64,");
+        _ = sb.append(encoded);
+        rest = str.slice(rest, at.unwrap() + needle.len, rest.len);
+    }
+    _ = sb.append(rest);
+    return sb.finish();
+}
+
+test "safe_filename neutralizes paths and hidden files" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    string a = safe_filename(&mut arena, "../../.bashrc");
+    string b = safe_filename(&mut arena, "a\r\nb\"c.pdf");
+    string c = safe_filename(&mut arena, "..");
+    assert_eq(a, "_.._.bashrc");
+    assert_eq(b, "a__b_c.pdf");
+    assert_eq(c, "attachment");
+    assert(can_open("Report.PDF"));
+    assert(!can_open("run.desktop"));
+    assert(!can_open("page.html"));
+}
+
+test "save never overwrites and cid images are inlined" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-att").unwrap();
+    defer tmp.cleanup();
+
+    string first = save(&mut arena, tmp.path(), "x.txt", str.as_bytes("one")).unwrap();
+    string second = save(&mut arena, tmp.path(), "x.txt", str.as_bytes("two")).unwrap();
+    assert(first != second);
+    assert(str.ends_with(second, "x (1).txt"));
+
+    string html = inline_image(&mut arena, "<img src=\"cid:logo\">", "logo", "image/png", str.as_bytes("abc"));
+    assert_eq(html, "<img src=\"data:image/png;base64,YWJj\">");
+    string untouched = inline_image(&mut arena, "cid:logo", "logo", "text/html", str.as_bytes("abc"));
+    assert_eq(untouched, "cid:logo");
+}

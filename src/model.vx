@@ -78,6 +78,109 @@ pub struct EmailBody {
     pub string html_text;
 }
 
+/// A decoded MIME attachment (or inline `cid:` image) as produced by parsing.
+pub struct Attachment {
+    pub string filename;
+    pub string content_type;
+    pub string content_id;
+    pub u8[] data;
+}
+
+/// What is known about a stored attachment without loading its bytes.
+@pack.Pack(version: 1)
+pub struct AttachmentInfo {
+    pub string filename;
+    pub string content_type;
+    pub string content_id;
+    pub u64 size;
+}
+
+/// Attachment list of one message, stored in the `attachment_meta` table.
+@pack.Pack(version: 1)
+pub struct AttachmentList {
+    pub u64 email_id;
+    pub AttachmentInfo[] items;
+}
+
+/// Bytes of one attachment, stored in the `attachment_data` table under `<email_id>:<index>`.
+@pack.Pack(version: 1)
+pub struct AttachmentBlob {
+    pub u8[] data;
+}
+
+/// Addressing and threading headers of a cached message, stored in the `headers` table.
+@pack.Pack(version: 1)
+pub struct MessageHeaders {
+    pub u64 email_id;
+    pub string message_id;
+    pub string references;
+    /// Every `To` recipient, formatted as an address list.
+    pub string to_all;
+    pub string cc_all;
+    pub string reply_to;
+}
+
+/// Where a message is on the IMAP server, stored in the `locations` table. Messages without one are in
+/// INBOX under their own UID.
+@pack.Pack(version: 1)
+pub struct RemoteLocation {
+    pub u64 email_id;
+    pub u64 account_id;
+    /// `INBOX`, `Archive`, `Trash` or `Sent`: the role, not the server's name for the folder.
+    pub string folder;
+    /// 0 when the server did not say.
+    pub u32 uid;
+    pub u32 uid_validity;
+}
+
+/// Changes to a message still to be made on the server, one record per message (`ops` table).
+@pack.Pack(version: 1)
+pub struct RemoteOp {
+    pub u64 email_id;
+    pub u64 account_id;
+    /// Grows with every change, so one made while the server is being updated is not lost.
+    pub u32 generation;
+    pub bool flags_dirty;
+    pub bool seen;
+    pub bool flagged;
+    /// Folder role to move to, or empty.
+    pub string move_to;
+    pub bool delete;
+    pub u32 attempts;
+}
+
+/// The parts of a queued message that `OutboxItem` does not hold (`outbox_extra` table).
+@pack.Pack(version: 1)
+pub struct OutboxExtra {
+    pub u64 outbox_id;
+    pub string bcc_addr;
+    pub string in_reply_to;
+    pub string references;
+    pub OutgoingFile[] files;
+}
+
+/// A file attached to a message being sent.
+@pack.Pack(version: 1)
+pub struct OutgoingFile {
+    pub string filename;
+    pub string content_type;
+    pub u8[] data;
+}
+
+/// A sent message still to be copied into the server's Sent folder (`appends` table).
+@pack.Pack(version: 1)
+pub struct PendingAppend {
+    pub u64 id;
+    pub u64 account_id;
+    /// The local copy of the message in the Sent view.
+    pub u64 email_id;
+    pub string message;
+    pub u32 attempts;
+}
+
+/// Ids with this bit set belong to messages VexMail created itself (its Sent copies).
+pub u64 LOCAL_ID_BIT = 0x8000000000000000;
+
 /// AI screening score stored in the `scores` table.
 @pack.Pack(version: 1)
 pub struct AiScore {
@@ -136,6 +239,8 @@ pub struct AppSettings {
     pub string theme_preset;
     pub bool onboarding_done;
     pub string default_inbox;
+    /// Minutes between automatic checks for new mail; 0 turns them off.
+    pub u32 auto_refresh_minutes;
     pub u16 web_port;
     pub string web_bind;
     pub bool web_secure_cookie;
@@ -189,6 +294,7 @@ pub AppSettings default_settings() {
         theme_preset: "geist",
         onboarding_done: false,
         default_inbox: "focus",
+        auto_refresh_minutes: 1,
         web_port: 7425,
         web_bind: "127.0.0.1",
         web_secure_cookie: false,

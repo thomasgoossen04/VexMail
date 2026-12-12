@@ -10,8 +10,7 @@ ROOT="dist/dmg"
 APP="$ROOT/VexMail.app/Contents"
 rm -rf "$ROOT"
 mkdir -p "$APP/MacOS" "$APP/Resources"
-cp "$BUILD/VexMail" "$BUILD/libai_bridge.dylib" "$APP/MacOS/"
-install_name_tool -add_rpath @executable_path "$APP/MacOS/VexMail" 2>/dev/null || true
+cp "$BUILD/VexMail" "$APP/MacOS/"
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Info.plist"
 
 ICONSET="dist/vexmail.iconset"

@@ -5,13 +5,16 @@ import store.settings.SettingsStore;
 import std.bytes;
 import std.collections.list;
 import std.collections.list.List;
+import attachments;
+import model.Attachment;
+import model.AttachmentList;
 import std.core.*;
+import std.encoding.url;
 import std.crypto;
 import std.crypto.hmac;
 import std.crypto.sha256;
 import std.encoding.base64;
 import std.encoding.hex;
-import std.encoding.url;
 import std.fmt;
 import std.http;
 import std.http.Headers;
@@ -292,7 +295,7 @@ string create_session_id(mut ServerState* self, i64 now) {
     return sid;
 }
 
-bool validate_and_touch_session(mut ServerState* self, string sid, i64 now) {
+bool validate_and_touch_session(mut ServerState* self, string sid, i64 now, bool touch) {
     mut Option<usize> expired_idx = none();
     mut bool matched = false;
     {
@@ -302,7 +305,7 @@ bool validate_and_touch_session(mut ServerState* self, string sid, i64 now) {
                 if (now - items[i].last_seen_at > SESSION_IDLE_SECS || now - items[i].created_at > SESSION_ABS_SECS) {
                     expired_idx = some(i);
                 } else {
-                    items[i].last_seen_at = now;
+                    if (touch) items[i].last_seen_at = now;
                     matched = true;
                 }
                 break;
@@ -346,7 +349,7 @@ Option<string> authenticated_session_id(mut ServerState* self, Request* req, mut
     Option<string> sid_opt = verify_cookie_value(scratch, raw_cookie.unwrap(), secret);
     if (sid_opt.is_none()) return none();
     string sid = sid_opt.unwrap();
-    if (!validate_and_touch_session(self, sid, now)) {
+    if (!validate_and_touch_session(self, sid, now, req.headers.get(AUTO_REFRESH_HEADER).is_none())) {
         return none();
     }
     return some(sid);
@@ -446,6 +449,9 @@ string render_auth_page(
     return sb.finish();
 }
 
+/// Marks the page's periodic update requests, which do not count as the user being there.
+string AUTO_REFRESH_HEADER = "X-Vexmail-Auto";
+
 string inject_webmail_chrome(mut Allocator alloc, string html, string csrf_token) {
     mut builder.StringBuilder inject = builder.create(alloc);
     _ = inject.append("<form method=\"POST\" action=\"/logout\" style=\"position:fixed;bottom:12px;right:16px;z-index:9999;\">");
@@ -456,8 +462,11 @@ string inject_webmail_chrome(mut Allocator alloc, string html, string csrf_token
     _ = inject.append("<script>(function(){var f=window.fetch;if(!f)return;window.fetch=function(u,o){");
     _ = inject.append("if(typeof u==='string'&&u.indexOf('/_ui/event')===0){o=o||{};var h=new Headers(o.headers||{});");
     _ = inject.append("var m=document.cookie.match(/(?:^|; )vexmail_csrf=([^;]+)/);");
-    _ = inject.append("if(m)h.set('X-CSRF-Token',decodeURIComponent(m[1]));o.headers=h;}");
-    _ = inject.append("return f.call(this,u,o);};})();</script>");
+    _ = inject.append("if(m)h.set('X-CSRF-Token',decodeURIComponent(m[1]));if(window.__vmAuto)h.set('X-Vexmail-Auto','1');o.headers=h;}");
+    _ = inject.append("return f.call(this,u,o).then(function(r){if(r.status===401)location.href='/login';return r;});};");
+    // Show new mail without a click: re-render every 15 s while the tab is visible.
+    _ = inject.append("setInterval(function(){if(document.visibilityState!=='visible'||!window.__vxSync)return;");
+    _ = inject.append("window.__vmAuto=true;window.__vxSync();window.__vmAuto=false;},15000);})();</script>");
     string inject_str = inject.finish();
 
     mut builder.StringBuilder sb = builder.create(alloc);
@@ -672,7 +681,41 @@ pub Response handle_request(
         return make_response(req_alloc, 200, "text/html; charset=utf-8", fragment);
     }
 
+    // --- Authenticated GET /attachment?m=<email id>&i=<index> ---
+    if (path == "/attachment" && req.method == Method.Get) {
+        if (!has_password || authenticated_session_id(self, req, req_alloc, now).is_none()) {
+            return make_response(req_alloc, 401, "text/plain; charset=utf-8", "Unauthorized");
+        }
+        return attachment_response(self, req.target, req_alloc);
+    }
+
     return make_response(req_alloc, 404, "text/plain; charset=utf-8", "Not Found");
+}
+
+/// Serves a stored attachment. Always as an opaque download: sender-supplied bytes and types must never
+/// be rendered in the webmail origin.
+Response attachment_response(mut ServerState* self, string target, mut Allocator alloc) {
+    Response missing = make_response(alloc, 404, "text/plain; charset=utf-8", "Not Found");
+    Option<str.Pair> parts = str.split_once(target, "?");
+    if (parts.is_none()) return missing;
+    string query = parts.unwrap().second;
+    Option<string> m = url.query_get(query, "m");
+    Option<string> i = url.query_get(query, "i");
+    if (m.is_none() || i.is_none()) return missing;
+    u64 email_id = str.parse_u64(m.unwrap(), 10) catch return missing;
+    u64 index = str.parse_u64(i.unwrap(), 10) catch return missing;
+
+    Option<AttachmentList> found = self.view.db.get_attachment_list(email_id, alloc) ?? none<AttachmentList>();
+    if (found.is_none() || index >= (found.unwrap().items.len as u64)) return missing;
+    Option<u8[]> data = self.view.db.get_attachment_data(email_id, index as usize, alloc) ?? none<u8[]>();
+    if (data.is_none()) return missing;
+
+    string name = attachments.safe_filename(alloc, found.unwrap().items[index as usize].filename);
+    string disposition = fmt.format(alloc, "attachment; filename=\"{}\"", [fmt.s(name)]) ?? "attachment";
+    mut Response resp = make_response(alloc, 200, "application/octet-stream", str.from_bytes(data.unwrap()));
+    _ = resp.headers.append("Content-Disposition", disposition);
+    _ = resp.headers.append("X-Content-Type-Options", "nosniff");
+    return resp;
 }
 
 /// Runs the authenticated Web SSR HTTP server on `bind_host:port` until shutdown signal.
@@ -681,6 +724,9 @@ pub Status<io.IoError> serve(mut ServerState* state, string bind_host, u16 port)
     net.SocketAddr addr = net.socket_addr(ip, port);
     mut net.TcpListener listener = try net.listen(addr);
     defer listener.close();
+    // A blocking `accept` is restarted after a signal, so an idle server would ignore Ctrl+C and `kill`
+    // until the next request: poll instead.
+    try listener.set_nonblocking(true);
 
     _ = signal.install_shutdown();
 
@@ -696,10 +742,16 @@ pub Status<io.IoError> serve(mut ServerState* state, string bind_host, u16 port)
     mut HeapAllocator req_heap = HeapAllocator {};
     while (!signal.any_shutdown()) {
         mut net.TcpStream conn = listener.accept() catch (e) {
+            if (e == io.IoError.WouldBlock) {
+                time.sleep(time.from_ms(50));
+                continue;
+            }
             if (e == io.IoError.Interrupted) continue;
             return Status.Err { error: e };
         };
         defer conn.close();
+        // Some systems hand the listener's mode on to the connection.
+        _ = conn.set_nonblocking(false);
         _ = conn.set_read_timeout(some(time.from_secs(15)));
         _ = conn.set_write_timeout(some(time.from_secs(15)));
 
@@ -859,6 +911,24 @@ test "web auth flow: setup, login, rate-limit, CSRF, SSR, logout" {
     Response resp_ev_ok = handle_request(&mut srv, &r_ev_ok, "127.0.0.1", &mut arena);
     assert_eq(resp_ev_ok.status.code, 200 as u16);
     assert(resp_ev_ok.body.len > 0);
+
+    // Attachments are served to the session only, as opaque downloads.
+    Attachment[1] files = [
+        Attachment { filename: "a\"b.html", content_type: "text/html", content_id: "", data: str.as_bytes("<b>x</b>") },
+    ];
+    mail_db.put_attachments(5, files, &mut arena).unwrap();
+    Request r_att_anon = make_test_req(&mut arena, Method.Get, "/attachment?m=5&i=0", "", "", "");
+    Response resp_att_anon = handle_request(&mut srv, &r_att_anon, "127.0.0.1", &mut arena);
+    assert_eq(resp_att_anon.status.code, 401 as u16);
+    Request r_att = make_test_req(&mut arena, Method.Get, "/attachment?m=5&i=0", auth_cookie, "", "");
+    Response resp_att = handle_request(&mut srv, &r_att, "127.0.0.1", &mut arena);
+    assert_eq(resp_att.status.code, 200 as u16);
+    assert_eq(resp_att.headers.get("Content-Type").unwrap(), "application/octet-stream");
+    assert_eq(resp_att.headers.get("Content-Disposition").unwrap(), "attachment; filename=\"a_b.html\"");
+    assert_eq(str.from_bytes(resp_att.body), "<b>x</b>");
+    Request r_att_bad = make_test_req(&mut arena, Method.Get, "/attachment?m=5&i=1", auth_cookie, "", "");
+    Response resp_att_bad = handle_request(&mut srv, &r_att_bad, "127.0.0.1", &mut arena);
+    assert_eq(resp_att_bad.status.code, 404 as u16);
 
     // 10. POST /logout revokes session; subsequent GET / redirects to /login
     Request r_logout = make_test_req(&mut arena, Method.Post, "/logout", auth_cookie, csrf_val, "");

@@ -12,7 +12,6 @@ mkdir -p "$STAGE"
 # VexMail.exe opens no console window; VexMail-cli.exe is for `auth set-password` and `--web`.
 python3 scripts/pe_subsystem.py gui "$BUILD/VexMail.exe" "$STAGE/VexMail.exe"
 python3 scripts/pe_subsystem.py console "$BUILD/VexMail.exe" "$STAGE/VexMail-cli.exe"
-cp "$BUILD/ai_bridge.dll" "$STAGE/"
 
 # makensis resolves relative paths against the script's directory, so build from inside the stage.
 cp packaging/windows/installer.nsi packaging/windows/vexmail.ico "$STAGE/"

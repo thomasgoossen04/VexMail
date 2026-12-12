@@ -12,8 +12,6 @@ contents:
     dst: /opt/vexmail/VexMail
     file_info:
       mode: 0755
-  - src: ./dist/linux/libai_bridge.so
-    dst: /opt/vexmail/libai_bridge.so
   - src: /opt/vexmail/VexMail
     dst: /usr/bin/vexmail
     type: symlink
@@ -26,8 +24,8 @@ contents:
 
 overrides:
   deb:
-    depends: [libc6, libstdc++6, libvulkan1]
+    depends: [libc6, libvulkan1]
   rpm:
-    depends: [glibc, libstdc++, vulkan-loader]
+    depends: [glibc, vulkan-loader]
   archlinux:
-    depends: [glibc, gcc-libs, vulkan-icd-loader]
+    depends: [glibc, vulkan-icd-loader]

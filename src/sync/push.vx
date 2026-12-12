@@ -1,0 +1,608 @@
+/// Makes the server match what the user did: flags, moves, permanent deletion and Sent copies. Everything
+/// comes from queues in the database, so it survives being offline.
+module sync.push;
+
+import mail;
+import mail.MailError;
+import mail.imap;
+import model.LOCAL_ID_BIT;
+import model.PendingAppend;
+import model.RemoteLocation;
+import model.RemoteOp;
+import std.collections.list.List;
+import std.core.*;
+import model.ScoreState;
+import model.Email;
+import model.AiScore;
+import model.Account;
+import std.mem.heap_allocator.HeapAllocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.time;
+import std.thread;
+import std.net;
+import std.io;
+import std.bytes;
+import std.fmt;
+import std.mem.Allocator;
+import std.string as str;
+import store.db;
+import store.db.MailDb;
+import sync.imap as sync_imap;
+
+/// A change the server keeps refusing is dropped after this many tries.
+u32 MAX_ATTEMPTS = 8;
+
+pub struct PushReport {
+    pub u32 applied;
+    /// Changes the server refused this time.
+    pub u32 refused;
+    pub u32 appended;
+}
+
+/// The session and the server's names for the folders VexMail uses.
+struct Session {
+    mut imap.Client* client;
+    imap.MailboxInfo[] boxes;
+    string trash;
+    string archive;
+    string sent;
+    /// The selected mailbox, to avoid selecting it again.
+    string selected;
+    u32 uid_validity;
+}
+
+/// The last component of a mailbox name, after its hierarchy delimiter.
+string leaf_name(imap.MailboxInfo* box) {
+    mut string name = box.name;
+    if (box.delimiter.len > 0) {
+        while (true) {
+            Option<str.Pair> parts = str.split_once(name, box.delimiter);
+            if (parts.is_none()) break;
+            name = parts.unwrap().second;
+        }
+    }
+    return name;
+}
+
+/// The mailbox for a role: the one the server marks with that special use, else one with a usual name.
+pub Option<string> find_folder(imap.MailboxInfo[] boxes, string role) {
+    mut string special = "\\Trash";
+    mut string[6] names = ["Trash", "Deleted Items", "Deleted Messages", "Deleted", "Prullenbak", "Verwijderde items"];
+    if (role == "Archive") {
+        special = "\\Archive";
+        names = ["Archive", "Archives", "Archief", "Archive", "Archive", "Archive"];
+    } else if (role == "Sent") {
+        special = "\\Sent";
+        names = ["Sent", "Sent Items", "Sent Messages", "Verzonden", "Verzonden items", "Verzonden berichten"];
+    }
+    for (i in 0..boxes.len) {
+        if (boxes[i].has_attribute(special)) return some(boxes[i].name);
+    }
+    for (n in 0..names.len) {
+        for (i in 0..boxes.len) {
+            if (str.eq_ignore_ascii_case(leaf_name(&boxes[i]), names[n])) return some(boxes[i].name);
+        }
+    }
+    return none();
+}
+
+/// The server's name for `role`, creating the folder if it has none.
+Result<string, MailError> folder_name(mut Session* s, mut Allocator alloc, string role) {
+    if (role == "INBOX") return ok("INBOX");
+    mut string known = s.trash;
+    if (role == "Archive") known = s.archive;
+    if (role == "Sent") known = s.sent;
+    if (known.len > 0) return ok(known);
+
+    mut string name = "";
+    Option<string> found = find_folder(s.boxes, role);
+    if (found.is_some()) {
+        name = found.unwrap();
+    } else {
+        // Some servers keep every folder under `INBOX.`: follow what is there.
+        name = role;
+        for (i in 0..s.boxes.len) {
+            if (str.starts_with(s.boxes[i].name, "INBOX.")) {
+                name = fmt.format(alloc, "INBOX.{}", [fmt.s(role)]) ?? role;
+                break;
+            }
+        }
+        try s.client.create(name);
+        _ = s.client.subscribe(name);
+    }
+    if (role == "Archive") {
+        s.archive = name;
+    } else if (role == "Sent") {
+        s.sent = name;
+    } else {
+        s.trash = name;
+    }
+    return ok(name);
+}
+
+Status<MailError> select_folder(mut Session* s, mut Allocator alloc, string name) {
+    if (s.selected == name) return Status.Ok;
+    s.selected = "";
+    imap.MailboxStatus st = try s.client.select(alloc, name);
+    s.selected = name;
+    s.uid_validity = st.uid_validity;
+    return Status.Ok;
+}
+
+/// Applies one queued change. `false`: nothing on the server matches it any more.
+Status<MailError> apply(
+    mut Session* s,
+    mut Allocator alloc,
+    mut MailDb* db,
+    RemoteOp* op,
+) {
+    Option<RemoteLocation> found = db.get_location(op.email_id, alloc) ?? none<RemoteLocation>();
+    mut u64 email_id = op.email_id;
+    if (found.is_some() && found.unwrap().uid != 0) {
+        RemoteLocation at = found.unwrap();
+        string name = try folder_name(s, alloc, at.folder);
+        try select_folder(s, alloc, name);
+        // A renumbered folder would make the UID name another message.
+        if ((s.uid_validity & 0xFFFF) == (at.uid_validity & 0xFFFF)) {
+            string uid = fmt.format(alloc, "{}", [fmt.u(at.uid as u64)]) catch return Status.Err { error: MailError.OutOfMemory };
+            if (op.flags_dirty) {
+                mut string action = "-FLAGS.SILENT";
+                if (op.seen) action = "+FLAGS.SILENT";
+                _ = try s.client.uid_store(alloc, uid, action, "(\\Seen)");
+                action = "-FLAGS.SILENT";
+                if (op.flagged) action = "+FLAGS.SILENT";
+                _ = try s.client.uid_store(alloc, uid, action, "(\\Flagged)");
+            }
+            if (op.delete) {
+                _ = try s.client.uid_store(alloc, uid, "+FLAGS.SILENT", "(\\Deleted)");
+                // Without UIDPLUS a plain EXPUNGE would also remove whatever else is marked: leave it marked.
+                if (s.client.has_capability("UIDPLUS")) try s.client.uid_expunge(uid);
+            } else if (op.move_to.len > 0 && op.move_to != at.folder) {
+                string target = try folder_name(s, alloc, op.move_to);
+                mut imap.CopyUid copied = imap.CopyUid {};
+                if (s.client.has_capability("MOVE") || s.client.has_capability("UIDPLUS")) {
+                    copied = try s.client.uid_move(alloc, uid, target);
+                } else {
+                    copied = try s.client.uid_copy(alloc, uid, target);
+                    _ = try s.client.uid_store(alloc, uid, "+FLAGS.SILENT", "(\\Deleted)");
+                }
+                u32 new_uid = (str.parse_u64(copied.dest, 10) ?? 0) as u32;
+                if (op.move_to == "INBOX") {
+                    if (new_uid != 0) {
+                        u64 new_id = sync_imap.email_id_for(op.account_id, copied.uid_validity, new_uid);
+                        _ = db.rekey_email(op.email_id, new_id, new_uid);
+                        email_id = new_id;
+                    } else {
+                        // Unknown new number: drop the copy here and let the next check fetch it.
+                        _ = db.delete_email(op.email_id);
+                    }
+                } else {
+                    RemoteLocation moved = RemoteLocation {
+                        email_id: op.email_id,
+                        account_id: op.account_id,
+                        folder: op.move_to,
+                        uid: new_uid,
+                        uid_validity: copied.uid_validity,
+                    };
+                    _ = db.put_location(&moved);
+                }
+            }
+        }
+    }
+    _ = db.finish_op(email_id, op.generation);
+    return Status.Ok;
+}
+
+/// Copies one sent message into the server's Sent folder.
+Status<MailError> append_sent(mut Session* s, mut Allocator alloc, mut MailDb* db, PendingAppend* pending) {
+    string name = try folder_name(s, alloc, "Sent");
+    imap.AppendUid stored = try s.client.append(name, "(\\Seen)", pending.message);
+    if (stored.uid != 0) {
+        RemoteLocation at = RemoteLocation {
+            email_id: pending.email_id,
+            account_id: pending.account_id,
+            folder: "Sent",
+            uid: stored.uid,
+            uid_validity: stored.uid_validity,
+        };
+        _ = db.put_location(&at);
+    }
+    _ = db.delete_append(pending.id);
+    return Status.Ok;
+}
+
+/// Sends every queued change of the account to the server. Connects only when there is something to do.
+pub Result<PushReport, MailError> push_changes(
+    mut Allocator alloc,
+    sync_imap.ImapConfig* cfg,
+    mut MailDb* db,
+) {
+    mut PushReport report = PushReport {};
+    mut List<RemoteOp> ops = db.list_ops(cfg.account_id, alloc) catch return ok(report);
+    mut List<PendingAppend> appends = db.list_appends(cfg.account_id, alloc) catch return ok(report);
+    if (ops.len() == 0 && appends.len() == 0) return ok(report);
+
+    mut imap.Client client = try imap.Client.connect(alloc, &cfg.endpoint);
+    defer client.close();
+    try client.login(cfg.auth);
+    imap.MailboxInfo[] boxes = try client.list(alloc, "", "*");
+    mut Session session = Session { client: &mut client, boxes: boxes };
+
+    RemoteOp[] op_items = ops.items();
+    for (i in 0..op_items.len) {
+        Status<MailError> done = apply(&mut session, alloc, db, &op_items[i]);
+        if (done.is_ok()) {
+            report.applied += 1;
+            continue;
+        }
+        MailError e = done.unwrap_err();
+        match (e) {
+            // The server said no to this one: the others may still work.
+            MailError.Rejected => {
+                _ = db.fail_op(op_items[i].email_id, op_items[i].generation, MAX_ATTEMPTS);
+                report.refused += 1;
+            }
+            else => return err(e),
+        }
+    }
+
+    // Gmail files sent mail itself; appending would make a second copy.
+    bool files_sent_itself = client.has_capability("X-GM-EXT-1");
+    PendingAppend[] append_items = appends.items();
+    for (i in 0..append_items.len) {
+        if (files_sent_itself) {
+            _ = db.delete_append(append_items[i].id);
+            continue;
+        }
+        Status<MailError> done = append_sent(&mut session, alloc, db, &append_items[i]);
+        if (done.is_ok()) {
+            report.appended += 1;
+            continue;
+        }
+        MailError e = done.unwrap_err();
+        match (e) {
+            MailError.Rejected => {
+                mut PendingAppend again = append_items[i];
+                again.attempts += 1;
+                if (again.attempts >= MAX_ATTEMPTS) {
+                    _ = db.delete_append(again.id);
+                } else {
+                    _ = db.put_append(&again);
+                }
+                report.refused += 1;
+            }
+            else => return err(e),
+        }
+    }
+
+    _ = client.logout();
+    return ok(report);
+}
+
+/// A small IMAP server that records the commands it is given.
+struct RecordingServer {
+    net.TcpListener listener;
+    usize connections;
+    /// Whether it offers `MOVE` and `UIDPLUS`.
+    bool modern;
+    u8[8192] log;
+    usize log_len;
+}
+
+void record(mut RecordingServer* srv, string line) {
+    for (i in 0..line.len) {
+        if (srv.log_len < srv.log.len) {
+            srv.log[srv.log_len] = line[i];
+            srv.log_len += 1;
+        }
+    }
+    if (srv.log_len < srv.log.len) {
+        srv.log[srv.log_len] = '\n';
+        srv.log_len += 1;
+    }
+}
+
+void reply_to(mut net.TcpStream* conn, string tag, string text) {
+    mut u8[512] buf = [];
+    _ = io.write_str(conn, fmt.bufprint(&mut buf, "{} {}\r\n", [fmt.s(tag), fmt.s(text)]));
+}
+
+void serve_recording(mut void* arg) {
+    mut RecordingServer* srv = arg as mut RecordingServer*;
+    for (_ in 0..srv.connections) {
+        mut net.TcpStream conn = srv.listener.accept() catch return;
+        defer conn.close();
+        string caps = "IMAP4rev1 AUTH=PLAIN";
+        mut string offered = caps;
+        if (srv.modern) offered = "IMAP4rev1 AUTH=PLAIN MOVE UIDPLUS";
+        mut u8[256] greet = [];
+        _ = io.write_str(&mut conn, fmt.bufprint(&mut greet, "* OK [CAPABILITY {}] ready\r\n", [fmt.s(offered)]));
+
+        mut u8[8192] pending = [];
+        mut usize have = 0;
+        // Bytes of an APPEND literal still to swallow, and the tag waiting for its answer.
+        mut usize literal = 0;
+        mut u8[16] tag_buf = [];
+        mut usize tag_len = 0;
+        mut bool done = false;
+        while (!done) {
+            usize n = conn.read(@slice(&mut pending[have], pending.len - have)) catch break;
+            if (n == 0) break;
+            have += n;
+            while (!done) {
+                mut usize used = 0;
+                if (literal > 0) {
+                    // The literal is followed by the end of the command line.
+                    if (have < literal + 2) break;
+                    used = literal + 2;
+                    literal = 0;
+                    reply_to(&mut conn, str.from_bytes(tag_buf[0..tag_len]), "OK [APPENDUID 8 5] APPEND done");
+                } else {
+                    Option<usize> end = str.find(str.from_bytes(pending[0..have]), "\r\n");
+                    if (end.is_none()) break;
+                    used = end.unwrap() + 2;
+                    Option<str.Pair> parts = str.split_once(str.from_bytes(pending[0..end.unwrap()]), " ");
+                    if (parts.is_some()) {
+                        string tag = parts.unwrap().first;
+                        string cmd = parts.unwrap().second;
+                        record(srv, cmd);
+                        if (str.starts_with(cmd, "CAPABILITY")) {
+                            mut u8[256] cap_buf = [];
+                            _ = io.write_str(&mut conn, fmt.bufprint(&mut cap_buf, "* CAPABILITY {}\r\n", [fmt.s(offered)]));
+                            reply_to(&mut conn, tag, "OK done");
+                        } else if (str.starts_with(cmd, "LIST")) {
+                            _ = io.write_str(&mut conn, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\Trash) \"/\" \"Prullenbak\"\r\n* LIST (\\Sent) \"/\" \"Verzonden\"\r\n");
+                            reply_to(&mut conn, tag, "OK LIST done");
+                        } else if (str.starts_with(cmd, "SELECT")) {
+                            mut string validity = "* OK [UIDVALIDITY 42] ok\r\n";
+                            if (str.contains(cmd, "Prullenbak")) validity = "* OK [UIDVALIDITY 7] ok\r\n";
+                            if (str.contains(cmd, "Archive")) validity = "* OK [UIDVALIDITY 9] ok\r\n";
+                            _ = io.write_str(&mut conn, "* 3 EXISTS\r\n");
+                            _ = io.write_str(&mut conn, validity);
+                            reply_to(&mut conn, tag, "OK [READ-WRITE] SELECT done");
+                        } else if (str.starts_with(cmd, "UID FETCH 10:12 (UID FLAGS)")) {
+                            // 10 was read elsewhere; 11 and 12 are gone from INBOX.
+                            _ = io.write_str(&mut conn, "* 1 FETCH (UID 10 FLAGS (\\Seen))\r\n");
+                            reply_to(&mut conn, tag, "OK FETCH done");
+                        } else if (str.starts_with(cmd, "UID MOVE 10 ") || str.starts_with(cmd, "UID COPY 10 ")) {
+                            reply_to(&mut conn, tag, "OK [COPYUID 7 10 501] done");
+                        } else if (str.starts_with(cmd, "UID MOVE 11 ")) {
+                            reply_to(&mut conn, tag, "OK [COPYUID 9 11 30] done");
+                        } else if (str.starts_with(cmd, "UID MOVE 30 ")) {
+                            reply_to(&mut conn, tag, "OK [COPYUID 42 30 77] done");
+                        } else if (str.starts_with(cmd, "APPEND")) {
+                            Option<usize> open = str.rfind_byte(cmd, '{');
+                            if (open.is_some()) {
+                                literal = (str.parse_u64(str.slice(cmd, open.unwrap() + 1, cmd.len - 1), 10) ?? 0) as usize;
+                                tag_len = tag.len;
+                                for (i in 0..tag.len) {
+                                    tag_buf[i] = tag[i];
+                                }
+                                _ = io.write_str(&mut conn, "+ go ahead\r\n");
+                            }
+                        } else if (str.starts_with(cmd, "LOGOUT")) {
+                            _ = io.write_str(&mut conn, "* BYE\r\n");
+                            reply_to(&mut conn, tag, "OK bye");
+                            done = true;
+                        } else {
+                            reply_to(&mut conn, tag, "OK done");
+                        }
+                    }
+                }
+                _ = bytes.copy(@slice(&mut pending[0], have - used), pending[used..have]);
+                have -= used;
+            }
+        }
+    }
+}
+
+Email inbox_mail(u64 id, u32 uid) {
+    return Email {
+        id: id, account_id: 1, folder: "INBOX", uid: uid, from_addr: "a@b.nl", from_name: "A",
+        to_addr: "me@zee.nl", subject: "s", snippet: "", date_unix: 1, unread: true, flagged: false,
+        has_attachments: false,
+    };
+}
+
+sync_imap.ImapConfig local_config(u16 port) {
+    return sync_imap.ImapConfig {
+        endpoint: mail.Endpoint { host: "127.0.0.1", port: port, security: mail.Security.Plain, timeout: time.from_secs(5) },
+        auth: mail.Auth.Password { user: "me", password: "x" },
+        account_id: 1,
+    };
+}
+
+test "changes reach the server as the right commands" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut RecordingServer srv = RecordingServer {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        connections: 5,
+        modern: true,
+    };
+    u16 port = srv.listener.local_addr().unwrap().port;
+    mut thread.Thread server = thread.spawn(&mut heap, serve_recording, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+    Account acct = Account {
+        id: 1, name: "Me", email: "me@zee.nl", username: "me", password_enc: "",
+        imap_host: "127.0.0.1", imap_port: port, imap_security: "plain",
+        smtp_host: "", smtp_port: 0, smtp_security: "plain",
+    };
+    mail_db.put_account(&acct).unwrap();
+    u64 first = sync_imap.email_id_for(1, 42, 10);
+    u64 second = sync_imap.email_id_for(1, 42, 11);
+    Email[2] stored = [inbox_mail(first, 10), inbox_mail(second, 11)];
+    mail_db.put_emails(stored).unwrap();
+    AiScore score = AiScore { email_id: second, spam_pct: 7, importance_pct: 70, reason: "r", state: ScoreState.Scored, scored_at: 1 };
+    mail_db.put_score(&score).unwrap();
+    sync_imap.ImapConfig cfg = local_config(port);
+
+    // Read, star and trash.
+    mut Email[1] changed = [stored[0]];
+    changed[0].unread = false;
+    changed[0].flagged = true;
+    changed[0].folder = "Trash";
+    mail_db.user_update(changed, true, true).unwrap();
+    PushReport one = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+    // A later check must not take the server's old flags for a change made elsewhere.
+    RemoteLocation trashed = mail_db.get_location(first, &mut arena).unwrap().unwrap();
+
+    // Delete it for good: it is deleted where it now is.
+    u64[1] gone = [first];
+    mail_db.user_delete(gone).unwrap();
+    PushReport two = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+
+    // Archive the second (there is no Archive folder yet) and bring it back.
+    changed[0] = stored[1];
+    changed[0].folder = "Archive";
+    mail_db.user_update(changed, false, true).unwrap();
+    PushReport three = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+    changed[0].folder = "INBOX";
+    mail_db.user_update(changed, false, true).unwrap();
+    PushReport four = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+
+    // A sent message is filed in the server's Sent folder.
+    PendingAppend pending = PendingAppend {
+        id: 99, account_id: 1, email_id: LOCAL_ID_BIT | 99, message: "Subject: hi\r\n\r\nbody\r\n",
+    };
+    mail_db.put_append(&pending).unwrap();
+    PushReport five = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+
+    server.join();
+    srv.listener.close();
+    string log = str.from_bytes(srv.log[0..srv.log_len]);
+
+    assert_eq(one.applied, 1 as u32);
+    assert(str.contains(log, "UID STORE 10 +FLAGS.SILENT (\\Seen)"));
+    assert(str.contains(log, "UID STORE 10 +FLAGS.SILENT (\\Flagged)"));
+    assert(str.contains(log, "UID MOVE 10 "));
+    assert(str.contains(log, "Prullenbak"));
+    assert_eq(trashed.uid, 501 as u32);
+    assert_eq(trashed.folder, "Trash");
+
+    assert_eq(two.applied, 1 as u32);
+    assert(str.contains(log, "UID STORE 501 +FLAGS.SILENT (\\Deleted)"));
+    assert(str.contains(log, "UID EXPUNGE 501"));
+    // Nothing is ever expunged without naming the message.
+    assert(!str.contains(log, "\nEXPUNGE"));
+
+    assert_eq(three.applied, 1 as u32);
+    assert(str.contains(log, "CREATE "));
+    assert(str.contains(log, "UID MOVE 11 "));
+    assert_eq(four.applied, 1 as u32);
+    assert(str.contains(log, "UID MOVE 30 "));
+    // Back in INBOX under its new number, with what was known about it.
+    u64 renumbered = sync_imap.email_id_for(1, 42, 77);
+    Option<Email> old_copy = mail_db.get_email(second, &mut arena).unwrap();
+    Email restored = mail_db.get_email(renumbered, &mut arena).unwrap().unwrap();
+    AiScore kept = mail_db.get_score(renumbered, &mut arena).unwrap().unwrap();
+    assert(old_copy.is_none());
+    assert_eq(restored.uid, 77 as u32);
+    assert_eq(restored.folder, "INBOX");
+    assert_eq(kept.spam_pct, 7 as u8);
+
+    assert_eq(five.appended, 1 as u32);
+    assert(str.contains(log, "APPEND "));
+    assert(str.contains(log, "Verzonden"));
+    RemoteLocation filed = mail_db.get_location(LOCAL_ID_BIT | 99, &mut arena).unwrap().unwrap();
+    assert_eq(filed.folder, "Sent");
+    assert_eq(filed.uid, 5 as u32);
+
+    usize left = mail_db.list_ops(1, &mut arena).unwrap().len();
+    assert_eq(left, 0 as usize);
+}
+
+test "a server without UIDPLUS is never told to expunge, and offline changes wait" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut RecordingServer srv = RecordingServer {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        connections: 1,
+        modern: false,
+    };
+    u16 port = srv.listener.local_addr().unwrap().port;
+    mut thread.Thread server = thread.spawn(&mut heap, serve_recording, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+    Account acct = Account {
+        id: 1, name: "Me", email: "me@zee.nl", username: "me", password_enc: "",
+        imap_host: "127.0.0.1", imap_port: port, imap_security: "plain",
+        smtp_host: "", smtp_port: 0, smtp_security: "plain",
+    };
+    mail_db.put_account(&acct).unwrap();
+    u64 id = sync_imap.email_id_for(1, 42, 10);
+    Email mail_ = inbox_mail(id, 10);
+    mail_db.put_email(&mail_).unwrap();
+
+    mut Email[1] changed = [mail_];
+    changed[0].folder = "Trash";
+    mail_db.user_update(changed, false, true).unwrap();
+    sync_imap.ImapConfig cfg = local_config(port);
+    _ = push_changes(&mut arena, &cfg, &mut mail_db).unwrap();
+    server.join();
+    srv.listener.close();
+    string log = str.from_bytes(srv.log[0..srv.log_len]);
+    assert(str.contains(log, "UID COPY 10 "));
+    assert(str.contains(log, "UID STORE 10 +FLAGS.SILENT (\\Deleted)"));
+    assert(!str.contains(log, "EXPUNGE"));
+
+    // The server is now unreachable: the change stays queued.
+    u64[1] gone = [id];
+    mail_db.user_delete(gone).unwrap();
+    bool failed = push_changes(&mut arena, &cfg, &mut mail_db).is_err();
+    usize waiting = mail_db.list_ops(1, &mut arena).unwrap().len();
+    assert(failed);
+    assert_eq(waiting, 1 as usize);
+}
+
+test "checking mail drops only what was removed elsewhere" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut RecordingServer srv = RecordingServer {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+        connections: 1,
+        modern: true,
+    };
+    u16 port = srv.listener.local_addr().unwrap().port;
+    mut thread.Thread server = thread.spawn(&mut heap, serve_recording, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+    Account acct = Account {
+        id: 1, name: "Me", email: "me@zee.nl", username: "me", password_enc: "",
+        imap_host: "127.0.0.1", imap_port: port, imap_security: "plain",
+        smtp_host: "", smtp_port: 0, smtp_security: "plain",
+    };
+    mail_db.put_account(&acct).unwrap();
+    u64 kept = sync_imap.email_id_for(1, 42, 10);
+    u64 removed = sync_imap.email_id_for(1, 42, 11);
+    u64 moving = sync_imap.email_id_for(1, 42, 12);
+    Email[3] stored = [inbox_mail(kept, 10), inbox_mail(removed, 11), inbox_mail(moving, 12)];
+    mail_db.put_emails(stored).unwrap();
+    // The third was archived here and the server has not heard yet.
+    mut Email[1] changed = [stored[2]];
+    changed[0].folder = "Archive";
+    mail_db.user_update(changed, false, true).unwrap();
+
+    sync_imap.ImapConfig cfg = local_config(port);
+    sync_imap.SyncReport report = sync_imap.sync_folder(&mut arena, &cfg, "INBOX", &mut mail_db, 50).unwrap();
+    server.join();
+    srv.listener.close();
+
+    assert_eq(report.vanished, 1 as u32);
+    Email read = mail_db.get_email(kept, &mut arena).unwrap().unwrap();
+    assert(!read.unread);
+    Option<Email> gone = mail_db.get_email(removed, &mut arena).unwrap();
+    Option<Email> waiting = mail_db.get_email(moving, &mut arena).unwrap();
+    assert(gone.is_none());
+    assert(waiting.is_some());
+}

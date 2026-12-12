@@ -1,0 +1,414 @@
+/// The one thread that talks to mail servers: periodic checks, Refresh and Send all go through it, so the
+/// window never waits on the network and a queued message is never sent twice.
+module sync.worker;
+
+import mail;
+import mail.MailError;
+import model.Account;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.string as str;
+import std.sync;
+import std.sync.Channel;
+import std.thread;
+import std.time;
+import store.db;
+import store.db.MailDb;
+import sync.config;
+import sync.imap as sync_imap;
+import sync.outbox as sync_outbox;
+import sync.push as sync_push;
+
+/// Automatic checks stop retrying a queued message after this many failures.
+u32 AUTO_SEND_ATTEMPTS = 5;
+
+enum SyncCmd {
+    Refresh { u64 account_id },
+    Send { u64 account_id },
+    /// Something changed here that the server should hear about.
+    Flush,
+    /// The interval changed: recompute when the next check is due.
+    Wake,
+    Stop,
+}
+
+enum Cycle {
+    Auto,
+    Manual,
+    Send,
+    /// Only push queued changes.
+    Push,
+}
+
+struct SyncShared {
+    mut MailDb* db;
+    string config_dir;
+    Channel<SyncCmd> ch;
+    atomic<u32> interval_secs;
+    /// Bumped when stored mail or the outbox changed.
+    atomic<u64> data_version;
+    /// Bumped when there is a new status message.
+    atomic<u64> message_version;
+    atomic<bool> stopping;
+    /// Guards the message fields.
+    sync.Lock lock;
+    u8[256] message;
+    usize message_len;
+    bool message_is_error;
+    /// The message answers something the user asked for.
+    bool message_is_manual;
+}
+
+pub struct SyncWorker {
+    mut SyncShared* shared;
+    mut Allocator alloc;
+    Option<thread.Thread> handle;
+    u32 interval_secs;
+}
+
+/// A status message copied out of the worker.
+pub struct SyncMessage {
+    pub string text;
+    pub bool is_error;
+    pub bool is_manual;
+}
+
+void publish(mut SyncShared* sh, string text, bool is_error, bool is_manual) {
+    mut sync.Lock* lock = &mut sh.lock;
+    lock.lock();
+    defer lock.unlock();
+    mut usize n = text.len;
+    if (n > sh.message.len) n = sh.message.len;
+    for (i in 0..n) {
+        sh.message[i] = text[i];
+    }
+    sh.message_len = n;
+    sh.message_is_error = is_error;
+    sh.message_is_manual = is_manual;
+    _ = sh.message_version.add(1);
+}
+
+/// Syncs and sends for every account (or just `only`, when not 0) and reports what happened.
+void run_cycle(mut SyncShared* sh, Cycle kind, u64 only, mut Allocator alloc) {
+    mut bool manual = false;
+    mut bool sending = false;
+    match (kind) {
+        Cycle.Manual => {
+            manual = true;
+        }
+        Cycle.Send => {
+            manual = true;
+            sending = true;
+        }
+        Cycle.Auto => {}
+        Cycle.Push => {}
+    }
+    bool push_only = is_push(kind);
+    mut u64 pushed = 0;
+    mut u64 refused = 0;
+    mut u32 max_attempts = AUTO_SEND_ATTEMPTS;
+    if (manual) max_attempts = U32_MAX;
+
+    mut u64 fetched = 0;
+    mut u64 updated = 0;
+    mut u64 vanished = 0;
+    mut u64 sent = 0;
+    mut u64 send_failed = 0;
+    mut u64 synced = 0;
+    mut bool did_remote = false;
+    mut bool smtp_configured = false;
+    mut string error = "";
+
+    mut List<Account> accounts = sh.db.list_accounts(alloc) catch return;
+    Account[] items = accounts.items();
+    for (i in 0..items.len) {
+        if (sh.stopping.load(MemoryOrder.acquire)) return;
+        Account acct = items[i];
+        if (only != 0 && acct.id != only) continue;
+
+        Option<sync_imap.ImapConfig> imap_opt = config.build_imap_config(&acct, sh.config_dir, alloc);
+        if (!sending && imap_opt.is_some()) {
+            sync_imap.ImapConfig icfg = imap_opt.unwrap();
+            // The user's changes go up first, so the check below does not see the old state.
+            Result<sync_push.PushReport, MailError> up = sync_push.push_changes(alloc, &icfg, sh.db);
+            if (up.is_ok()) {
+                sync_push.PushReport report = up.unwrap();
+                pushed += report.applied as u64 + report.appended as u64;
+                refused += report.refused as u64;
+            } else {
+                error = fmt.format(alloc, "Could not update the server: {}", [fmt.s(mail.error_name(up.unwrap_err()))]) ?? "Could not update the server";
+            }
+            if (!push_only) {
+                did_remote = true;
+                Result<sync_imap.SyncReport, MailError> res = sync_imap.sync_folder(alloc, &icfg, "INBOX", sh.db, 50);
+                if (res.is_ok()) {
+                    sync_imap.SyncReport rep = res.unwrap();
+                    fetched += rep.fetched as u64;
+                    updated += rep.updated as u64;
+                    vanished += rep.vanished as u64;
+                    synced += 1;
+                } else {
+                    error = fmt.format(alloc, "IMAP sync error: {}", [fmt.s(mail.error_name(res.unwrap_err()))]) ?? "IMAP sync failed";
+                }
+            }
+        }
+        if (push_only) continue;
+
+        Option<sync_outbox.SmtpConfig> smtp_opt = config.build_smtp_config(&acct, sh.config_dir, alloc);
+        if (smtp_opt.is_some()) {
+            smtp_configured = true;
+            sync_outbox.SmtpConfig scfg = smtp_opt.unwrap();
+            sync_outbox.DrainReport drained = sync_outbox.drain_outbox_for_account(alloc, &scfg, sh.db, acct.id, max_attempts);
+            sent += drained.sent as u64;
+            send_failed += drained.failed as u64;
+            // Copy what was just sent into the server's Sent folder.
+            if (drained.sent > 0 && imap_opt.is_some()) {
+                sync_imap.ImapConfig icfg = imap_opt.unwrap();
+                Result<sync_push.PushReport, MailError> up = sync_push.push_changes(alloc, &icfg, sh.db);
+                if (up.is_err()) {
+                    error = fmt.format(alloc, "Sent, but not yet saved to the Sent folder: {}", [fmt.s(mail.error_name(up.unwrap_err()))]) ?? "Not saved to Sent";
+                }
+            }
+        }
+
+        // Removed in the settings while we were syncing it: drop what was just stored.
+        Option<Account> still = sh.db.get_account(acct.id, alloc) ?? some(acct);
+        if (still.is_none()) _ = sh.db.delete_account(acct.id);
+    }
+
+    if (manual || fetched + updated + vanished + sent + send_failed + pushed > 0) _ = sh.data_version.add(1);
+
+    if (push_only) {
+        if (error.len > 0) {
+            publish(sh, error, true, false);
+        } else if (refused > 0) {
+            publish(sh, "The server refused a change; it will be tried again", true, false);
+        }
+        return;
+    }
+
+    if (sending) {
+        if (sent > 0) {
+            publish(sh, "Message sent via SMTP", false, true);
+        } else if (smtp_configured) {
+            publish(sh, "SMTP failed; message kept in Outbox for retry", true, true);
+        } else {
+            publish(sh, "Message queued in Outbox (configure SMTP in Settings → Accounts)", false, true);
+        }
+        return;
+    }
+    if (error.len > 0) {
+        publish(sh, error, true, manual);
+    } else if (manual && !did_remote) {
+        publish(sh, "Mailbox refreshed (configure IMAP in Settings → Accounts to sync)", false, true);
+    } else if (manual && sent > 0) {
+        string text = fmt.format(alloc, "Synced {} account(s) ({} new) · sent {}", [fmt.u(synced), fmt.u(fetched), fmt.u(sent)]) ?? "Synced mailbox";
+        publish(sh, text, false, true);
+    } else if (manual) {
+        string text = fmt.format(alloc, "Synced {} account(s) ({} new, {} updated)", [fmt.u(synced), fmt.u(fetched), fmt.u(updated)]) ?? "Synced mailbox";
+        publish(sh, text, false, true);
+    } else if (fetched > 0) {
+        string text = fmt.format(alloc, "{} new message(s)", [fmt.u(fetched)]) ?? "New mail";
+        publish(sh, text, false, false);
+    }
+}
+
+bool is_push(Cycle kind) {
+    match (kind) {
+        Cycle.Push => return true,
+        else => return false,
+    }
+}
+
+void sync_loop(mut void* arg) {
+    mut SyncShared* sh = arg as mut SyncShared*;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut Channel<SyncCmd>* ch = &mut sh.ch;
+    mut time.Instant last = time.now();
+    // Check once as soon as the app starts.
+    mut bool first = true;
+
+    while (!sh.stopping.load(MemoryOrder.acquire)) {
+        u32 secs = sh.interval_secs.load(MemoryOrder.acquire);
+        mut time.Duration wait = time.from_secs(3600);
+        if (secs > 0) {
+            i64 waited = last.elapsed().as_secs();
+            if (first || waited >= (secs as i64)) {
+                wait = time.from_ms(0);
+            } else {
+                wait = time.from_secs((secs as i64) - waited);
+            }
+        }
+
+        mut Cycle kind = Cycle.Auto;
+        mut u64 only = 0;
+        mut bool run = false;
+        Result<SyncCmd, sync.ChannelError> got = ch.recv_timeout(wait);
+        if (got.is_ok()) {
+            SyncCmd cmd = got.unwrap();
+            match (cmd) {
+                SyncCmd.Refresh { account_id } => {
+                    kind = Cycle.Manual;
+                    only = account_id;
+                    run = true;
+                }
+                SyncCmd.Send { account_id } => {
+                    kind = Cycle.Send;
+                    only = account_id;
+                    run = true;
+                }
+                SyncCmd.Flush => {
+                    kind = Cycle.Push;
+                    run = true;
+                }
+                SyncCmd.Wake => {}
+                SyncCmd.Stop => {
+                    sh.stopping.store(true, MemoryOrder.release);
+                }
+            }
+        } else if (got.unwrap_err() == sync.ChannelError.Timeout) {
+            run = secs > 0;
+        } else {
+            sh.stopping.store(true, MemoryOrder.release);
+        }
+        if (!run) continue;
+
+        mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+        run_cycle(sh, kind, only, &mut arena);
+        arena.destroy();
+        match (kind) {
+            Cycle.Send => {}
+            Cycle.Push => {}
+            else => {
+                last = time.now();
+                first = false;
+            }
+        }
+    }
+}
+
+/// Starts the sync thread. It checks mail every `interval_secs` seconds (0: only when asked).
+pub Result<SyncWorker, thread.ThreadError> start(
+    mut Allocator alloc,
+    mut MailDb* db,
+    string config_dir,
+    u32 interval_secs,
+) {
+    mut SyncShared* sh = mem.create<SyncShared>(alloc) catch return err(thread.ThreadError.OutOfMemory);
+    sh.db = db;
+    sh.config_dir = config_dir;
+    sh.ch = sync.create_channel<SyncCmd>(alloc, 32) catch return err(thread.ThreadError.OutOfMemory);
+    sh.lock = sync.create_lock(alloc) catch return err(thread.ThreadError.OutOfMemory);
+    sh.interval_secs.store(interval_secs, MemoryOrder.release);
+    sh.data_version.store(0, MemoryOrder.relaxed);
+    sh.message_version.store(0, MemoryOrder.relaxed);
+    sh.stopping.store(false, MemoryOrder.relaxed);
+    sh.message_len = 0;
+    thread.Thread th = try thread.spawn(alloc, sync_loop, sh as mut void*);
+    return ok(SyncWorker { shared: sh, alloc: alloc, handle: some(th), interval_secs: interval_secs });
+}
+
+/// Checks mail and sends the outbox now, for one account or all (0).
+pub bool refresh(SyncWorker* self, u64 account_id) {
+    return self.shared.ch.try_send(SyncCmd.Refresh { account_id: account_id }).is_ok();
+}
+
+/// Sends the outbox of one account now.
+pub bool send_outbox(SyncWorker* self, u64 account_id) {
+    return self.shared.ch.try_send(SyncCmd.Send { account_id: account_id }).is_ok();
+}
+
+/// Pushes queued flag changes, moves and deletions to the server now.
+pub bool flush(SyncWorker* self) {
+    return self.shared.ch.try_send(SyncCmd.Flush).is_ok();
+}
+
+pub void set_interval(mut SyncWorker* self, u32 interval_secs) {
+    if (interval_secs == self.interval_secs) return;
+    self.interval_secs = interval_secs;
+    self.shared.interval_secs.store(interval_secs, MemoryOrder.release);
+    _ = self.shared.ch.try_send(SyncCmd.Wake);
+}
+
+pub u64 data_version(SyncWorker* self) {
+    return self.shared.data_version.load(MemoryOrder.acquire);
+}
+
+pub u64 message_version(SyncWorker* self) {
+    return self.shared.message_version.load(MemoryOrder.acquire);
+}
+
+/// The latest status message, its text copied into `out`.
+pub SyncMessage message(mut SyncWorker* self, mut u8[] out) {
+    mut SyncShared* sh = self.shared;
+    mut sync.Lock* lock = &mut sh.lock;
+    lock.lock();
+    defer lock.unlock();
+    mut usize n = sh.message_len;
+    if (n > out.len) n = out.len;
+    for (i in 0..n) {
+        out[i] = sh.message[i];
+    }
+    return SyncMessage { text: str.from_bytes(out[0..n]), is_error: sh.message_is_error, is_manual: sh.message_is_manual };
+}
+
+/// Stops the thread, waiting for a request in flight to finish.
+pub void stop(mut SyncWorker* self) {
+    self.shared.stopping.store(true, MemoryOrder.release);
+    _ = self.shared.ch.try_send(SyncCmd.Stop);
+    self.shared.ch.close();
+    if (self.handle.is_some()) {
+        mut thread.Thread th = self.handle.take().unwrap();
+        th.join();
+    }
+    self.shared.ch.destroy();
+    self.shared.lock.destroy();
+    mem.destroy(self.alloc, self.shared);
+}
+
+test "the sync worker checks mail on its own and reports what is new" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    mut sync_imap.MockImapServer srv = sync_imap.MockImapServer {
+        listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+    };
+    u16 port = srv.listener.local_addr().unwrap().port;
+    mut thread.Thread server = thread.spawn(&mut heap, sync_imap.mock_imap_worker, (&mut srv) as mut void*).unwrap();
+
+    mut MailDb mail_db = db.open_memory(&mut heap).unwrap();
+    defer mail_db.close();
+    Account acct = Account {
+        id: 1, name: "B", email: "bob@example.com", username: "bob", password_enc: "",
+        imap_host: "127.0.0.1", imap_port: port, imap_security: "plain",
+        smtp_host: "", smtp_port: 0, smtp_security: "plain",
+    };
+    mail_db.put_account(&acct).unwrap();
+
+    // Nothing asks it to: the first check happens by itself.
+    mut SyncWorker w = start(&mut heap, &mut mail_db, "", 60).unwrap();
+    mut usize spins = 0;
+    while (w.message_version() == 0 && spins < 500) {
+        time.sleep(time.from_ms(10));
+        spins += 1;
+    }
+    u64 changed = w.data_version();
+    mut u8[256] buf = [];
+    SyncMessage msg = w.message(&mut buf);
+    w.stop();
+    server.join();
+    srv.listener.close();
+
+    assert(changed > 0);
+    assert_eq(msg.text, "1 new message(s)");
+    assert(!msg.is_manual);
+    usize stored = mail_db.list_emails(&mut arena).unwrap().len();
+    assert_eq(stored, 1 as usize);
+}

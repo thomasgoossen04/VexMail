@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Linux installers (.deb, .rpm, Arch .pkg.tar.zst) and the AppImage into dist/.
-# Run after `vmm build --release --target linux`. Needs patchelf, nfpm and appimagetool
+# Run after `vmm build --release --target linux`. Needs nfpm and appimagetool
 # ($NFPM and $APPIMAGETOOL override the PATH lookup).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,9 +11,6 @@ STAGE="dist/linux"
 rm -rf "$STAGE" dist/VexMail.AppDir
 mkdir -p "$STAGE"
 install -m755 "$BUILD/VexMail" "$STAGE/VexMail"
-install -m644 "$BUILD/libai_bridge.so" "$STAGE/libai_bridge.so"
-# Resolve libai_bridge.so from the program's own directory, wherever it is installed.
-patchelf --set-rpath '$ORIGIN' "$STAGE/VexMail"
 
 NFPM="${NFPM:-nfpm}"
 for format in deb rpm archlinux; do
@@ -22,7 +19,7 @@ done
 
 APPDIR="dist/VexMail.AppDir"
 mkdir -p "$APPDIR/usr/bin"
-cp "$STAGE/VexMail" "$STAGE/libai_bridge.so" "$APPDIR/usr/bin/"
+cp "$STAGE/VexMail" "$APPDIR/usr/bin/"
 ln -s usr/bin/VexMail "$APPDIR/AppRun"
 sed 's/^Exec=vexmail$/Exec=VexMail/' packaging/linux/vexmail.desktop > "$APPDIR/vexmail.desktop"
 cp packaging/linux/vexmail.png "$APPDIR/vexmail.png"

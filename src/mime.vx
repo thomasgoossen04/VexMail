@@ -4,6 +4,7 @@ import mail.Address;
 import mail.MailError;
 import mail.address;
 import mail.mime as mmime;
+import model.Attachment;
 import std.collections.list;
 import std.collections.list.List;
 import std.core.*;
@@ -14,14 +15,6 @@ import std.mem.heap_allocator.HeapAllocator;
 import std.string as str;
 import std.string.builder;
 import std.string.builder.StringBuilder;
-
-/// Metadata for an email attachment part discovered during MIME parsing.
-pub struct AttachmentMeta {
-    pub string filename;
-    pub string content_type;
-    pub string section;
-    pub usize raw_size;
-}
 
 /// High-level parsed email ready for local storage and UI display.
 pub struct ParsedMail {
@@ -36,7 +29,13 @@ pub struct ParsedMail {
     pub string plain_text;
     pub string html_text;
     pub string snippet;
-    pub AttachmentMeta[] attachments;
+    pub Attachment[] attachments;
+    /// Every recipient, for reply-all.
+    pub string to_all;
+    pub string cc_all;
+    pub string reply_to;
+    /// Ids of the messages this one follows, each in angle brackets.
+    pub string references;
 }
 
 bool starts_with_ci(string s, string prefix) {
@@ -238,6 +237,9 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
         }
     }
 
+    mut string to_all = "";
+    if (to_res.is_ok()) to_all = join_addresses(alloc, to_res.unwrap());
+
     mut string cc_addr = "";
     Result<Address[], MailError> cc_res = msg.cc(alloc);
     if (cc_res.is_ok()) {
@@ -246,6 +248,13 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
             cc_addr = cc_list[0].addr;
         }
     }
+
+    mut string cc_all = "";
+    if (cc_res.is_ok()) cc_all = join_addresses(alloc, cc_res.unwrap());
+    mut string reply_to = "";
+    Result<Address[], MailError> reply_res = msg.addresses(alloc, "Reply-To");
+    if (reply_res.is_ok()) reply_to = join_addresses(alloc, reply_res.unwrap());
+    string references = msg.header_text(alloc, "References") ?? "";
 
     string auth_results = msg.header_text(alloc, "Authentication-Results") ?? "";
     string message_id = msg.message_id();
@@ -271,22 +280,26 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
         plain_text = strip_html_to_text(alloc, html_text);
     }
 
-    mut List<AttachmentMeta> atts = list.create<AttachmentMeta>(alloc);
+    mut List<Attachment> atts = list.create<Attachment>(alloc);
     for (i in 0..msg.parts.len) {
         mmime.Part* p = &msg.parts[i];
-        if (p.is_attachment()) {
+        // Inline images with a Content-ID are kept too: the HTML body refers to them as `cid:`.
+        bool inline_image = p.content_id.len > 0 && p.media_type == "image";
+        if (p.is_attachment() || inline_image) {
             string ct = fmt.format(alloc, "{}/{}", [fmt.s(p.media_type), fmt.s(p.subtype)]) ?? "application/octet-stream";
             mut string fname = p.filename;
             if (fname.len == 0) fname = "attachment";
-            _ = atts.push(AttachmentMeta {
+            mut StringBuilder body = builder.create(alloc);
+            _ = msg.decode_body(i, &mut body);
+            _ = atts.push(Attachment {
                 filename: fname,
                 content_type: ct,
-                section: p.section,
-                raw_size: p.body.len,
+                content_id: p.content_id,
+                data: str.as_bytes(body.finish()),
             });
         }
     }
-    AttachmentMeta[] mut att_slice;
+    Attachment[] mut att_slice;
     if (atts.len() > 0) {
         var taken = atts.take_items();
         if (taken.is_ok()) {
@@ -311,7 +324,40 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
         html_text: html_text,
         snippet: snippet,
         attachments: att_slice,
+        to_all: to_all,
+        cc_all: cc_all,
+        reply_to: reply_to,
+        references: references,
     });
+}
+
+/// The addresses as `a@x, "Name" <b@y>` text that parses back.
+pub string join_addresses(mut Allocator alloc, Address[] items) {
+    mut StringBuilder sb = builder.create(alloc);
+    for (i in 0..items.len) {
+        if (items[i].addr.len == 0) continue;
+        if (sb.len() > 0) _ = sb.append(", ");
+        if (items[i].name.len > 0) {
+            _ = sb.append_byte('"');
+            for (ch in items[i].name) {
+                if (ch != '"' && ch != '\\' && ch != '\r' && ch != '\n') _ = sb.append_byte(ch);
+            }
+            _ = sb.append("\" <");
+            _ = sb.append(items[i].addr);
+            _ = sb.append_byte('>');
+        } else {
+            _ = sb.append(items[i].addr);
+        }
+    }
+    return sb.finish();
+}
+
+/// Whether any part is a file the user would save (rather than only inline images).
+pub bool has_files(Attachment[] items) {
+    for (i in 0..items.len) {
+        if (items[i].content_id.len == 0) return true;
+    }
+    return false;
 }
 
 /// Builds a `mail.mime.Draft` ready for `mail.smtp.Client.send` or `mail.mime.render`.
@@ -357,6 +403,8 @@ test "parse_raw_email decodes RFC 2047 UTF-8 headers and multipart/alternative" 
     assert_eq(pm.attachments.len, 1 as usize);
     assert_eq(pm.attachments[0].filename, "invoice.pdf");
     assert_eq(pm.attachments[0].content_type, "application/pdf");
+    assert_eq(str.from_bytes(pm.attachments[0].data), "%PDF-1.4\n");
+    assert(has_files(pm.attachments));
 }
 
 test "strip_html_to_text removes scripts and decodes entities" {

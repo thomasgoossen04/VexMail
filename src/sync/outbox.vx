@@ -2,14 +2,25 @@ module sync.outbox;
 
 import app.recovery;
 import mail;
+import mail.address;
 import mail.MailError;
 import mail.mime as mmime;
 import mail.smtp;
 import mime;
+import model.Account;
+import model.Attachment;
+import model.Email;
+import model.EmailBody;
+import model.LOCAL_ID_BIT;
+import model.MessageHeaders;
+import model.OutboxExtra;
+import model.PendingAppend;
 import model.OutboxItem;
+import std.collections.list;
 import std.collections.list.List;
 import std.core.*;
 import std.io;
+import std.mem;
 import std.mem.Allocator;
 import std.mem.arena_allocator.ArenaAllocator;
 import std.mem.heap_allocator.HeapAllocator;
@@ -40,6 +51,8 @@ pub struct DrainReport {
 
 pub struct RecoveredDraft {
     pub string to_addr;
+    pub string cc_addr;
+    pub string bcc_addr;
     pub string subject;
     pub string body_text;
 }
@@ -55,9 +68,20 @@ pub Result<string, MailError> test_connection(mut Allocator alloc, SmtpConfig* c
     return ok("SMTP OK");
 }
 
-/// Sends a single `OutboxItem` over SMTP via `mail.smtp.Client`.
-pub Status<MailError> send_item(mut Allocator alloc, SmtpConfig* cfg, OutboxItem* item) {
-    mmime.Draft draft = try mime.build_draft(
+/// A message as it went over the wire, so the copy in Sent is the same one.
+pub struct SentMessage {
+    pub string raw;
+    pub string message_id;
+}
+
+/// Renders and sends a queued message. `extra` holds blind copies, threading headers and files.
+pub Result<SentMessage, MailError> send_item(
+    mut Allocator alloc,
+    SmtpConfig* cfg,
+    OutboxItem* item,
+    OutboxExtra* extra,
+) {
+    mut mmime.Draft draft = try mime.build_draft(
         alloc,
         cfg.from_name,
         cfg.from_addr,
@@ -65,8 +89,44 @@ pub Status<MailError> send_item(mut Allocator alloc, SmtpConfig* cfg, OutboxItem
         item.cc_addr,
         item.subject,
         item.body_text,
-        "",
+        extra.in_reply_to,
     );
+    if (str.trim(extra.bcc_addr).len > 0) {
+        draft.bcc = try address.parse_list(alloc, extra.bcc_addr);
+    }
+    draft.references = extra.references;
+    mut mmime.Attachment[] files;
+    if (extra.files.len > 0) {
+        files = mem.alloc_slice<mmime.Attachment>(alloc, extra.files.len) catch return err(MailError.OutOfMemory);
+    }
+    for (i in 0..extra.files.len) {
+        files[i] = mmime.Attachment {
+            filename: extra.files[i].filename,
+            content_type: extra.files[i].content_type,
+            data: extra.files[i].data,
+        };
+    }
+    draft.attachments = files;
+
+    mut StringBuilder id = builder.create(alloc);
+    try mmime.new_message_id(&mut id, draft.from.domain());
+    string message_id = id.finish();
+    draft.message_id = message_id;
+
+    mut StringBuilder rendered = builder.create(alloc);
+    try mmime.render(&draft, &mut rendered);
+    string raw = rendered.finish();
+
+    mut List<string> recipients = list.create<string>(alloc);
+    for (i in 0..draft.to.len) {
+        _ = recipients.push(draft.to[i].addr);
+    }
+    for (i in 0..draft.cc.len) {
+        _ = recipients.push(draft.cc[i].addr);
+    }
+    for (i in 0..draft.bcc.len) {
+        _ = recipients.push(draft.bcc[i].addr);
+    }
 
     mut string ehlo = cfg.ehlo_domain;
     if (ehlo.len == 0) ehlo = "vexmail.local";
@@ -74,13 +134,82 @@ pub Status<MailError> send_item(mut Allocator alloc, SmtpConfig* cfg, OutboxItem
     mut smtp.Client client = try smtp.Client.connect(alloc, &cfg.endpoint, ehlo);
     defer client.close();
     try client.login(cfg.auth);
-    try client.send(&draft);
+    try client.send_raw(draft.from.addr, recipients.items(), raw);
     _ = client.quit();
-    return Status.Ok;
+    return ok(SentMessage { raw: raw, message_id: message_id });
+}
+
+/// Keeps a copy of a sent message in the Sent view, and queues it for the server's Sent folder.
+void keep_sent_copy(
+    mut Allocator alloc,
+    SmtpConfig* cfg,
+    mut MailDb* db,
+    OutboxItem* item,
+    OutboxExtra* extra,
+    SentMessage* sent,
+) {
+    i64 now = time.unix_time().as_secs() as i64;
+    u64 email_id = LOCAL_ID_BIT | ((now as u64) << 16) | (item.id & 0xFFFF);
+    Email copy = Email {
+        id: email_id,
+        account_id: item.account_id,
+        folder: "Sent",
+        uid: 0,
+        from_addr: cfg.from_addr,
+        from_name: cfg.from_name,
+        to_addr: item.to_addr,
+        subject: item.subject,
+        snippet: mime.make_snippet(alloc, item.body_text, 140),
+        date_unix: now,
+        unread: false,
+        flagged: false,
+        has_attachments: extra.files.len > 0,
+    };
+    _ = db.put_email(&copy);
+    EmailBody body = EmailBody { email_id: email_id, plain_text: item.body_text, html_text: "" };
+    _ = db.put_body(&body);
+    MessageHeaders headers = MessageHeaders {
+        email_id: email_id,
+        message_id: sent.message_id,
+        references: extra.references,
+        to_all: item.to_addr,
+        cc_all: item.cc_addr,
+        reply_to: "",
+    };
+    _ = db.put_headers(&headers);
+    if (extra.files.len > 0) {
+        mut Attachment[] files = mem.alloc_slice<Attachment>(alloc, extra.files.len) catch return;
+        for (i in 0..extra.files.len) {
+            files[i] = Attachment {
+                filename: extra.files[i].filename,
+                content_type: extra.files[i].content_type,
+                content_id: "",
+                data: extra.files[i].data,
+            };
+        }
+        _ = db.put_attachments(email_id, files, alloc);
+    }
+
+    Option<Account> acct = db.get_account(item.account_id, alloc) ?? none<Account>();
+    if (acct.is_some() && acct.unwrap().imap_host.len > 0) {
+        PendingAppend pending = PendingAppend {
+            id: email_id,
+            account_id: item.account_id,
+            email_id: email_id,
+            message: sent.raw,
+        };
+        _ = db.put_append(&pending);
+    }
 }
 
 /// Drains queued `OutboxItem`s from `db` for `account_id` (or all items if `account_id == 0`).
-pub DrainReport drain_outbox_for_account(mut Allocator alloc, SmtpConfig* cfg, mut MailDb* db, u64 account_id) {
+pub DrainReport drain_outbox_for_account(
+    mut Allocator alloc,
+    SmtpConfig* cfg,
+    mut MailDb* db,
+    u64 account_id,
+    u32 max_attempts,
+) {
     mut DrainReport rep = DrainReport { sent: 0, failed: 0 };
     mut List<OutboxItem> items = db.list_outbox(alloc) catch return rep;
     defer items.destroy();
@@ -89,8 +218,13 @@ pub DrainReport drain_outbox_for_account(mut Allocator alloc, SmtpConfig* cfg, m
     for (i in 0..slice.len) {
         OutboxItem item = slice[i];
         if (account_id != 0 && item.account_id != account_id) continue;
-        Status<MailError> res = send_item(alloc, cfg, &item);
+        if (item.attempts >= max_attempts) continue;
+        Option<OutboxExtra> found = db.get_outbox_extra(item.id, alloc) ?? none<OutboxExtra>();
+        OutboxExtra extra = found.unwrap_or(OutboxExtra { outbox_id: item.id });
+        Result<SentMessage, MailError> res = send_item(alloc, cfg, &item, &extra);
         if (res.is_ok()) {
+            SentMessage sent = res.unwrap();
+            keep_sent_copy(alloc, cfg, db, &item, &extra, &sent);
             _ = db.delete_outbox(item.id);
             rep.sent += 1;
         } else {
@@ -106,24 +240,37 @@ pub DrainReport drain_outbox_for_account(mut Allocator alloc, SmtpConfig* cfg, m
 
 /// Drains all queued `OutboxItem`s from `db`, deleting sent items and recording errors on failures.
 pub DrainReport drain_outbox(mut Allocator alloc, SmtpConfig* cfg, mut MailDb* db) {
-    return drain_outbox_for_account(alloc, cfg, db, 0);
+    return drain_outbox_for_account(alloc, cfg, db, 0, U32_MAX);
 }
 
 // --- Crash-Safe Draft Autosave (`app.recovery`) ---
 
-/// Persists the active composer draft atomically under `<data_dir>/recovery/`.
-pub void autosave_draft(string data_dir, string to_addr, string subject, string body_text, mut Allocator alloc) {
+/// Marks drafts that hold Cc and Bcc lines.
+string DRAFT_FORMAT = "vexmail-draft-2\n";
+
+/// Persists the active composer draft atomically under `<data_dir>/recovery/`. Attachments are not kept.
+pub void autosave_draft(
+    string data_dir,
+    string to_addr,
+    string cc_addr,
+    string bcc_addr,
+    string subject,
+    string body_text,
+    mut Allocator alloc,
+) {
     if (data_dir.len == 0) return;
-    if (to_addr.len == 0 && subject.len == 0 && body_text.len == 0) {
+    if (to_addr.len == 0 && cc_addr.len == 0 && bcc_addr.len == 0 && subject.len == 0 && body_text.len == 0) {
         clear_draft(data_dir, alloc);
         return;
     }
     mut StringBuilder sb = builder.create(alloc);
     defer sb.destroy();
-    _ = sb.append(to_addr);
-    _ = sb.append_byte('\n');
-    _ = sb.append(subject);
-    _ = sb.append_byte('\n');
+    _ = sb.append(DRAFT_FORMAT);
+    string[4] lines = [to_addr, cc_addr, bcc_addr, subject];
+    for (i in 0..lines.len) {
+        _ = sb.append(lines[i]);
+        _ = sb.append_byte('\n');
+    }
     _ = sb.append(body_text);
     _ = recovery.autosave(data_dir, DRAFT_DOC_ID, "VexMail Draft", "", str.as_bytes(sb.view()), alloc);
 }
@@ -134,19 +281,29 @@ pub Option<RecoveredDraft> load_recovered_draft(string data_dir, mut Allocator a
     recovery.Entry[] entries = recovery.list_recoverable(data_dir, alloc) catch return none();
     for (i in 0..entries.len) {
         if (entries[i].doc_id == DRAFT_DOC_ID) {
-            string payload = str.from_bytes(entries[i].content);
-            Option<str.Pair> p1 = str.split_once(payload, "\n");
-            if (p1.is_none()) return none();
-            string to_addr = p1.unwrap().first;
-            Option<str.Pair> p2 = str.split_once(p1.unwrap().second, "\n");
-            if (p2.is_none()) {
-                return some(RecoveredDraft { to_addr: to_addr, subject: p1.unwrap().second, body_text: "" });
+            mut string rest = str.from_bytes(entries[i].content);
+            // Drafts saved before Cc and Bcc existed have no format line.
+            bool current = str.starts_with(rest, DRAFT_FORMAT);
+            if (current) rest = str.slice(rest, DRAFT_FORMAT.len, rest.len);
+            mut string[4] lines = ["", "", "", ""];
+            mut usize wanted = 2;
+            if (current) wanted = 4;
+            for (k in 0..wanted) {
+                Option<str.Pair> parts = str.split_once(rest, "\n");
+                if (parts.is_none()) {
+                    lines[k] = rest;
+                    rest = "";
+                } else {
+                    lines[k] = parts.unwrap().first;
+                    rest = parts.unwrap().second;
+                }
             }
-            return some(RecoveredDraft {
-                to_addr: to_addr,
-                subject: p2.unwrap().first,
-                body_text: p2.unwrap().second,
-            });
+            if (current) {
+                return some(RecoveredDraft {
+                    to_addr: lines[0], cc_addr: lines[1], bcc_addr: lines[2], subject: lines[3], body_text: rest,
+                });
+            }
+            return some(RecoveredDraft { to_addr: lines[0], subject: lines[1], body_text: rest });
         }
     }
     return none();
@@ -267,12 +424,13 @@ test "app.recovery draft autosave, recover, and clear roundtrip" {
     mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-draft").unwrap();
     defer tmp.cleanup();
 
-    autosave_draft(tmp.path(), "bob@example.com", "Draft Subject", "Line 1\nLine 2", &mut arena);
+    autosave_draft(tmp.path(), "bob@example.com", "eve@example.com", "", "Draft Subject", "Line 1\nLine 2", &mut arena);
 
     Option<RecoveredDraft> rec = load_recovered_draft(tmp.path(), &mut arena);
     assert(rec.is_some());
     RecoveredDraft d = rec.unwrap();
     assert_eq(d.to_addr, "bob@example.com");
+    assert_eq(d.cc_addr, "eve@example.com");
     assert_eq(d.subject, "Draft Subject");
     assert_eq(d.body_text, "Line 1\nLine 2");
 

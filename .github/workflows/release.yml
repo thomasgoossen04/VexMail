@@ -59,7 +59,7 @@ jobs:
             vendor/llama.cpp
             native/build
             native/build-*
-          key: native-llama-b13190-${{ hashFiles('native/CMakeLists.txt', 'native/ai_bridge/**') }}
+          key: native-llama-b13190-${{ hashFiles('native/CMakeLists.txt', 'native/ai_bridge/**', 'scripts/build_native.sh') }}
 
       - name: Check and test (Linux)
         run: |
@@ -108,7 +108,7 @@ jobs:
 
   macos:
     name: Build macOS installer
-    runs-on: macos-14
+    runs-on: macos-15
     continue-on-error: true
     steps:
       - name: Checkout VexMail

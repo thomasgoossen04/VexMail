@@ -12,7 +12,12 @@ VexMail is a single native binary that runs as a GPU-accelerated desktop app or 
 ## What VexMail does
 
 - **Local-first IMAP & SMTP.** Multiple email accounts with a combined **All Accounts** view, incremental UID/CONDSTORE/QRESYNC sync, an offline-safe Outbox, and crash-safe draft recovery.
+- **Two-way with your server.** Read, star, archive, trash and delete are applied on the IMAP server, and wait in a queue while you are offline. Sent mail is saved to the server's Sent folder.
+- **Writing.** Reply, reply-all and forward with quoting and conversation threading, Cc/Bcc and attachments (up to 14 MB).
+- **New mail on its own.** VexMail checks in the background every minute (configurable under **Settings → General**, or off), without blocking the window.
 - **On-device AI triage.** Embeds `llama.cpp` directly into the binary via `@cpp_import` with GBNF grammar-constrained JSON output and prompt-injection delimiters. Pick between **CPU Only**, **Efficiency (iGPU)**, or **Performance (dGPU)** (Vulkan on Linux/Windows, Metal on macOS) — or point it at an external OpenAI-compatible server (`llama-server` / Ollama).
+- **HTML mail, safely.** Webmail shows messages in a sandboxed frame; the desktop app renders them natively with [litehtml](https://github.com/litehtml/litehtml) (`uic`'s `html` feature). No scripts run, and remote images stay blocked until you allow them. Attachments can be downloaded and opened.
+- **Bulk actions.** Tick messages (or Ctrl/Shift-click, `x`, Ctrl+A on desktop) to archive, delete, restore, star, mark or move them together. `1`–`4` move to a smart inbox, and `bucket:feed` in search filters by one.
 - **Smart Inboxes you control.** Tune the spam/importance ranges for **Focus**, **Feed**, **Screener**, and **Junk**, add VIP allowlist / blocklist fast-path rules, or override any message with one click.
 - **Desktop GPU & Self-Hosted Webmail.** The same UI renders natively on the desktop and as an authenticated SSR web app (`VexMail --web --port 7425`) with PBKDF2-HMAC-SHA256 login, `HttpOnly` session cookies, CSRF protection, and login rate limiting.
 - **Encrypted local credentials.** IMAP/SMTP passwords are encrypted at rest with XChaCha20-Poly1305 (`<config>/master.key`, `0600`), with optional `VEXMAIL_MAIL_PASSWORD` / `VEXMAIL_MASTER_KEY` environment overrides for VPS deployments.
@@ -45,7 +50,7 @@ $ cd VexMail
 $ vmm run
 ```
 
-`vmm` automatically runs the `[[pre_build]]` hook in `vmm.toml` to fetch `llama.cpp` and build `libai_bridge` the first time you build.
+`vmm` automatically runs the `[[pre_build]]` hook in `vmm.toml` to fetch `llama.cpp` and build the AI bridge. Both are linked statically, so the result is a single executable.
 
 ### Self-hosted webmail mode
 
@@ -55,6 +60,8 @@ $ VexMail --web --bind 127.0.0.1 --port 7425
 ```
 
 Put it behind Caddy or Nginx for TLS termination and enable **Require HTTPS** in **Settings → Web Access**.
+
+See [docs/deployment.md](docs/deployment.md) for a `systemd` unit and Caddy configuration.
 
 ### Running tests
 

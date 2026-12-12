@@ -6,6 +6,7 @@ import mail.imap;
 import mime;
 import model.Email;
 import model.EmailBody;
+import model.MessageHeaders;
 import model.SyncState;
 import std.core.*;
 import std.fmt;
@@ -17,7 +18,11 @@ import std.net;
 import std.string as str;
 import std.thread;
 import std.time;
+import std.collections.list.List;
+import std.string.builder;
+import std.string.builder.StringBuilder;
 import store.db;
+import store.db as db_store;
 import store.db.MailDb;
 
 pub struct ImapConfig {
@@ -56,49 +61,96 @@ pub Result<string, MailError> test_connection(mut Allocator alloc, ImapConfig* c
     return ok(msg);
 }
 
-void apply_flag_update(mut MailDb* db, u64 email_id, imap.FetchItem* it, mut Allocator alloc) {
-    if (!it.has_flags) return;
-    Option<Email> cur_opt = db.get_email(email_id, alloc) ?? none<Email>();
-    if (cur_opt.is_none()) return;
-    mut Email e = cur_opt.unwrap();
-    e.unread = !it.has_flag("\\Seen");
-    e.flagged = it.has_flag("\\Flagged");
-    _ = db.put_email(&e);
+/// Applies the server's flags to a cached message; returns whether it changed.
+bool apply_flag_update(mut MailDb* db, u64 email_id, imap.FetchItem* it) {
+    if (!it.has_flags) return false;
+    return db.update_flags(email_id, !it.has_flag("\\Seen"), it.has_flag("\\Flagged")) ?? false;
 }
 
-/// Deletes cached messages matching a simple comma-separated / `lo:hi` IMAP UID sequence set.
-u32 apply_vanished_uids(mut MailDb* db, u64 account_id, u32 uid_validity, string seq_set) {
-    if (seq_set.len == 0) return 0;
-    mut u32 removed = 0;
-    mut str.SplitIter it = str.split(seq_set, ",");
-    while (true) {
-        Option<string> tok_opt = it.next();
-        if (tok_opt.is_none()) break;
-        string tok = str.trim(tok_opt.unwrap());
-        if (tok.len == 0) continue;
-        Option<str.Pair> range = str.split_once(tok, ":");
-        if (range.is_some()) {
-            u64 lo = str.parse_u64(range.unwrap().first, 10) catch continue;
-            u64 hi = str.parse_u64(range.unwrap().second, 10) catch continue;
-            if (hi >= lo && hi - lo < 10_000) {
-                mut u64 u = lo;
-                while (u <= hi) {
-                    _ = db.delete_email(email_id_for(account_id, uid_validity, u as u32));
-                    removed += 1;
-                    u += 1;
-                }
+/// How many cached messages get their addressing headers filled in per check.
+usize HEADER_BACKFILL = 100;
+
+/// Compares the cached INBOX with the server: flags follow the server, and messages it no longer has are
+/// dropped, except ones the user moved or changed here. This needs no server extension.
+Status<MailError> reconcile(
+    mut Allocator alloc,
+    mut imap.Client* client,
+    ImapConfig* cfg,
+    u32 uid_validity,
+    mut MailDb* db,
+    mut SyncReport* rep,
+) {
+    mut List<db_store.CachedMessage> cached = db.inbox_cache(cfg.account_id, alloc) catch return Status.Ok;
+    db_store.CachedMessage[] items = cached.items();
+
+    // A renumbered mailbox makes every cached UID meaningless.
+    mut u32 lo = 0;
+    mut u32 hi = 0;
+    for (i in 0..items.len) {
+        if (items[i].id != email_id_for(cfg.account_id, uid_validity, items[i].uid)) {
+            if (items[i].in_inbox && !items[i].pending) _ = db.delete_email(items[i].id);
+            continue;
+        }
+        if (lo == 0 || items[i].uid < lo) lo = items[i].uid;
+        if (items[i].uid > hi) hi = items[i].uid;
+    }
+    if (hi == 0) return Status.Ok;
+
+    mut u8[64] range_buf = [];
+    string range = fmt.bufprint(&mut range_buf, "{}:{}", [fmt.u(lo as u64), fmt.u(hi as u64)]);
+    imap.FetchItem[] server = try client.uid_fetch(alloc, range, "(UID FLAGS)");
+    mut StringBuilder missing_headers = builder.create(alloc);
+    mut usize asked = 0;
+    for (i in 0..items.len) {
+        if (items[i].id != email_id_for(cfg.account_id, uid_validity, items[i].uid)) continue;
+        mut bool present = false;
+        for (j in 0..server.len) {
+            if (server[j].uid != items[i].uid) continue;
+            if (server[j].has_flags && server[j].has_flag("\\Deleted")) break;
+            present = true;
+            if (apply_flag_update(db, items[i].id, &server[j])) rep.updated += 1;
+            break;
+        }
+        if (!present) {
+            if (items[i].in_inbox && !items[i].pending) {
+                _ = db.delete_email(items[i].id);
+                rep.vanished += 1;
             }
-        } else {
-            u64 u = str.parse_u64(tok, 10) catch continue;
-            _ = db.delete_email(email_id_for(account_id, uid_validity, u as u32));
-            removed += 1;
+        } else if (!items[i].has_headers && asked < HEADER_BACKFILL) {
+            if (asked > 0) _ = missing_headers.append_byte(',');
+            mut u8[16] num = [];
+            _ = missing_headers.append(fmt.bufprint(&mut num, "{}", [fmt.u(items[i].uid as u64)]));
+            asked += 1;
         }
     }
-    return removed;
+
+    // Mail cached before VexMail kept these headers: needed to reply to all and to thread replies.
+    if (asked == 0) return Status.Ok;
+    imap.FetchItem[] heads = try client.uid_fetch(alloc, missing_headers.view(), "(UID BODY.PEEK[HEADER])");
+    for (i in 0..heads.len) {
+        imap.FetchItem* fi = &heads[i];
+        if (fi.uid == 0) continue;
+        Option<string> raw = fi.section("BODY[HEADER]");
+        if (raw.is_none()) continue;
+        mime.ParsedMail pm = mime.parse_raw_email(alloc, raw.unwrap()) catch continue;
+        store_headers(db, email_id_for(cfg.account_id, uid_validity, fi.uid), &pm);
+    }
+    return Status.Ok;
 }
 
-/// Synchronizes `folder` from IMAP into `db` using QRESYNC / CONDSTORE when supported,
-/// falling back cleanly to incremental UID range fetch.
+void store_headers(mut MailDb* db, u64 email_id, mime.ParsedMail* pm) {
+    MessageHeaders headers = MessageHeaders {
+        email_id: email_id,
+        message_id: pm.message_id,
+        references: pm.references,
+        to_all: pm.to_all,
+        cc_all: pm.cc_all,
+        reply_to: pm.reply_to,
+    };
+    _ = db.put_headers(&headers);
+}
+
+/// Synchronizes `folder` (INBOX) from IMAP into `db`: brings cached messages up to date, then fetches new ones.
 pub Result<SyncReport, MailError> sync_folder(
     mut Allocator alloc,
     ImapConfig* cfg,
@@ -110,41 +162,20 @@ pub Result<SyncReport, MailError> sync_folder(
     defer client.close();
     try client.login(cfg.auth);
 
-    bool has_qresync = client.has_capability("QRESYNC");
-    bool has_condstore = client.has_capability("CONDSTORE") || has_qresync;
-    if (has_qresync) {
-        _ = client.enable(alloc, ["QRESYNC"]);
-    } else if (has_condstore) {
-        _ = client.enable(alloc, ["CONDSTORE"]);
-    }
-
     Option<SyncState> prev_opt = db.get_sync_state(cfg.account_id, folder, alloc) ?? none<SyncState>();
     mut u32 prev_uid_validity = 0;
-    mut u64 prev_modseq = 0;
     mut u32 last_uid = 0;
     if (prev_opt.is_some()) {
         SyncState ps = prev_opt.unwrap();
         prev_uid_validity = ps.uid_validity;
-        prev_modseq = ps.highest_modseq;
         last_uid = ps.last_uid;
     }
 
-    mut imap.MailboxStatus st = imap.MailboxStatus {};
-    if (has_qresync && prev_uid_validity > 0 && prev_modseq > 0) {
-        imap.Resync resync = imap.Resync {
-            uid_validity: prev_uid_validity,
-            modseq: prev_modseq,
-            known_uids: "",
-        };
-        st = try client.select_qresync(alloc, folder, resync);
-    } else {
-        st = try client.select(alloc, folder);
-    }
+    imap.MailboxStatus st = try client.select(alloc, folder);
 
     // UIDVALIDITY changed: discard prior UID cursor.
     if (prev_uid_validity != 0 && st.uid_validity != 0 && prev_uid_validity != st.uid_validity) {
         last_uid = 0;
-        prev_modseq = 0;
     }
 
     mut SyncReport rep = SyncReport {
@@ -155,38 +186,7 @@ pub Result<SyncReport, MailError> sync_folder(
         uid_validity: st.uid_validity,
         highest_modseq: st.highest_modseq,
     };
-
-    // Apply QRESYNC vanished & changed items returned during SELECT.
-    if (st.vanished.len > 0) {
-        rep.vanished += apply_vanished_uids(db, cfg.account_id, st.uid_validity, st.vanished);
-    }
-    for (i in 0..st.changed.len) {
-        imap.FetchItem* ci = &st.changed[i];
-        if (ci.uid > 0) {
-            apply_flag_update(db, email_id_for(cfg.account_id, st.uid_validity, ci.uid), ci, alloc);
-            rep.updated += 1;
-        }
-    }
-
-    // CONDSTORE incremental flag sync when QRESYNC wasn't used on SELECT.
-    if (has_condstore && !has_qresync && prev_modseq > 0 && st.highest_modseq > prev_modseq && last_uid > 0) {
-        mut u8[64] rng_buf = [];
-        string known_range = fmt.bufprint(&mut rng_buf, "1:{}", [fmt.u(last_uid as u64)]);
-        Result<imap.Changes, MailError> ch_res = client.uid_fetch_changes(alloc, known_range, "(UID FLAGS)", prev_modseq);
-        if (ch_res.is_ok()) {
-            imap.Changes ch = ch_res.unwrap();
-            for (i in 0..ch.changed.len) {
-                imap.FetchItem* ci = &ch.changed[i];
-                if (ci.uid > 0) {
-                    apply_flag_update(db, email_id_for(cfg.account_id, st.uid_validity, ci.uid), ci, alloc);
-                    rep.updated += 1;
-                }
-            }
-            if (ch.vanished.len > 0) {
-                rep.vanished += apply_vanished_uids(db, cfg.account_id, st.uid_validity, ch.vanished);
-            }
-        }
-    }
+    try reconcile(alloc, &mut client, cfg, st.uid_validity, db, &mut rep);
 
     // Fetch new messages since `last_uid`.
     mut u32 highest_seen_uid = last_uid;
@@ -219,6 +219,11 @@ pub Result<SyncReport, MailError> sync_folder(
 
             mime.ParsedMail pm = mime.parse_raw_email(alloc, raw_rfc) catch continue;
             u64 eid = email_id_for(cfg.account_id, st.uid_validity, fi.uid);
+            if (fi.uid > highest_seen_uid) highest_seen_uid = fi.uid;
+            // Marked for removal, or already here (a message that came back from Archive or Trash).
+            if (fi.has_flag("\\Deleted")) continue;
+            Option<Email> known = db.get_email(eid, alloc) ?? none<Email>();
+            if (known.is_some()) continue;
 
             mut i64 date_u = pm.date_unix;
             if (date_u == 0) date_u = fi.internal_date;
@@ -239,7 +244,7 @@ pub Result<SyncReport, MailError> sync_folder(
                 date_unix: date_u,
                 unread: !fi.has_flag("\\Seen"),
                 flagged: fi.has_flag("\\Flagged"),
-                has_attachments: pm.attachments.len > 0,
+                has_attachments: mime.has_files(pm.attachments),
             };
             EmailBody body_rec = EmailBody {
                 email_id: eid,
@@ -248,9 +253,9 @@ pub Result<SyncReport, MailError> sync_folder(
             };
             _ = db.put_email(&email_rec);
             _ = db.put_body(&body_rec);
-
-            if (fi.uid > highest_seen_uid) {
-                highest_seen_uid = fi.uid;
+            store_headers(db, eid, &pm);
+            if (pm.attachments.len > 0) {
+                _ = db.put_attachments(eid, pm.attachments, alloc);
             }
             rep.fetched += 1;
         }
@@ -268,6 +273,42 @@ pub Result<SyncReport, MailError> sync_folder(
 
     _ = client.logout();
     return ok(rep);
+}
+
+/// Downloads one already-synced message again and stores its attachments (for mail cached before
+/// attachments were kept). Returns `false` if the server no longer has that exact message.
+pub Result<bool, MailError> fetch_attachments(
+    mut Allocator alloc,
+    ImapConfig* cfg,
+    string folder,
+    mut MailDb* db,
+    u64 email_id,
+    u32 uid,
+) {
+    mut imap.Client client = try imap.Client.connect(alloc, &cfg.endpoint);
+    defer client.close();
+    try client.login(cfg.auth);
+    imap.MailboxStatus st = try client.select(alloc, folder);
+    // A changed UIDVALIDITY would make `uid` name a different message.
+    if (email_id_for(cfg.account_id, st.uid_validity, uid) != email_id) {
+        _ = client.logout();
+        return ok(false);
+    }
+
+    mut u8[32] seq_buf = [];
+    string seq = fmt.bufprint(&mut seq_buf, "{}", [fmt.u(uid as u64)]);
+    imap.FetchItem[] items = try client.uid_fetch(alloc, seq, "(UID BODY.PEEK[])");
+    mut bool stored = false;
+    for (i in 0..items.len) {
+        imap.FetchItem* fi = &items[i];
+        if (fi.uid != uid) continue;
+        Option<string> raw_opt = fi.section("BODY[]");
+        if (raw_opt.is_none()) continue;
+        mime.ParsedMail pm = mime.parse_raw_email(alloc, raw_opt.unwrap()) catch continue;
+        stored = db.put_attachments(email_id, pm.attachments, alloc).is_ok();
+    }
+    _ = client.logout();
+    return ok(stored);
 }
 
 /// Runs one IMAP IDLE wait cycle on `folder`. Returns `true` if server events arrived.
@@ -299,11 +340,11 @@ pub Result<bool, MailError> idle_once(
 
 // --- Local TCP Mock IMAP Server Integration Test ---
 
-struct MockImapServer {
-    net.TcpListener listener;
+pub struct MockImapServer {
+    pub net.TcpListener listener;
 }
 
-void mock_imap_worker(mut void* arg) {
+pub void mock_imap_worker(mut void* arg) {
     mut MockImapServer* srv = arg as mut MockImapServer*;
     mut net.TcpStream conn = srv.listener.accept() catch return;
     defer conn.close();

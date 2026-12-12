@@ -1,0 +1,384 @@
+/// The message editor: recipients, subject, text, the quoted original and attached files.
+module views.compose;
+
+import mail.mime as mmime;
+import model.OutgoingFile;
+import std.bytes;
+import std.collections.list;
+import std.collections.list.List;
+import std.core.*;
+import std.fmt;
+import std.fs;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.os;
+import std.path;
+import std.process;
+import std.string as str;
+import std.thread;
+import std.testing;
+import ui;
+import ui.controls.TextField;
+import ui.cx.Cx;
+import ui.element.Element;
+import ui.event.Action;
+import ui.event.CursorIcon;
+import ui.style.Visual;
+import ui.theme.Theme;
+import ui.style.Align;
+import uic;
+import uic.icons;
+import uic.icons.LucideIcon;
+import uic.inputs;
+import uic.text_area;
+import uic.text_area.TextArea;
+
+pub u32 ACT_TOGGLE_CC = 200;
+pub u32 ACT_BROWSE = 201;
+pub u32 ACT_ATTACH_PATH = 202;
+pub u32 ACT_REMOVE_FILE = 203;
+pub u32 ACT_DROP_QUOTE = 204;
+pub u32 ACT_DISCARD = 205;
+
+/// Room for the attachments of one message; base64 makes them a third larger on the way.
+usize MAX_ATTACHED_BYTES = 14 * 1024 * 1024;
+
+/// A file chooser running on its own thread, so the window keeps responding while it is open.
+struct Picker {
+    atomic<u32> state;
+    u8[2048] path;
+    usize len;
+}
+
+u32 PICK_RUNNING = 1;
+u32 PICK_DONE = 2;
+
+pub struct ComposeState {
+    pub TextField to_input;
+    pub TextField cc_input;
+    pub TextField bcc_input;
+    pub TextField subject_input;
+    pub TextField path_input;
+    pub TextArea body;
+    pub bool show_cc;
+    /// Owns the reply context and attached files of the message being written.
+    mut HeapAllocator* heap;
+    mut ArenaAllocator* arena;
+    pub string in_reply_to;
+    pub string references;
+    pub string quote;
+    pub List<OutgoingFile> files;
+    mut Picker? picker;
+}
+
+pub ComposeState create(mut Allocator alloc) {
+    mut HeapAllocator* heap = mem.create<HeapAllocator>(ctx.allocator).expect("oom");
+    *heap = HeapAllocator {};
+    mut ArenaAllocator* arena = mem.create<ArenaAllocator>(ctx.allocator).expect("oom");
+    *arena = ArenaAllocator { child: heap };
+    return ComposeState {
+        to_input: TextField.create(alloc, "compose-to").placeholder("recipient@example.com, another@example.com"),
+        cc_input: TextField.create(alloc, "compose-cc").placeholder("Cc"),
+        bcc_input: TextField.create(alloc, "compose-bcc").placeholder("Bcc"),
+        subject_input: TextField.create(alloc, "compose-subject").placeholder("Subject"),
+        path_input: TextField.create(alloc, "compose-path").placeholder("/path/to/file"),
+        body: text_area.TextArea.create(alloc, "compose-body").placeholder("Write your reply or message..."),
+        heap: heap,
+        arena: arena,
+        files: list.create<OutgoingFile>(alloc),
+    };
+}
+
+pub void destroy(mut ComposeState* self) {
+    // A chooser still open keeps its memory: its thread writes there when it closes.
+    if (mut Picker* p = self.picker) {
+        if (p.state.load(MemoryOrder.acquire) == PICK_DONE) mem.destroy(ctx.allocator, p);
+    }
+    self.to_input.destroy();
+    self.cc_input.destroy();
+    self.bcc_input.destroy();
+    self.subject_input.destroy();
+    self.path_input.destroy();
+    self.body.destroy();
+    self.files.destroy();
+    self.arena.destroy();
+    mem.destroy(ctx.allocator, self.arena);
+    mem.destroy(ctx.allocator, self.heap);
+}
+
+string keep(mut ComposeState* self, string s) {
+    if (s.len == 0) return "";
+    mut u8[] copy = mem.alloc_slice<u8>(self.arena, s.len) catch return "";
+    _ = bytes.copy(copy, str.as_bytes(s));
+    return str.from_bytes(copy);
+}
+
+/// Empties every field, ready for a new message.
+pub void clear(mut ComposeState* self) {
+    self.to_input.set_text("");
+    self.cc_input.set_text("");
+    self.bcc_input.set_text("");
+    self.subject_input.set_text("");
+    self.path_input.set_text("");
+    self.body.set_text("");
+    self.show_cc = false;
+    self.files.clear();
+    self.in_reply_to = "";
+    self.references = "";
+    self.quote = "";
+    self.arena.destroy();
+    *self.arena = ArenaAllocator { child: self.heap };
+}
+
+/// Starts a message with these recipients and context. All strings are copied.
+pub void begin(
+    mut ComposeState* self,
+    string to,
+    string cc,
+    string subject,
+    string quote,
+    string in_reply_to,
+    string references,
+) {
+    self.clear();
+    self.to_input.set_text(self.keep(to));
+    self.cc_input.set_text(self.keep(cc));
+    self.subject_input.set_text(self.keep(subject));
+    self.show_cc = cc.len > 0;
+    self.quote = self.keep(quote);
+    self.in_reply_to = self.keep(in_reply_to);
+    self.references = self.keep(references);
+}
+
+usize attached_bytes(ComposeState* self) {
+    OutgoingFile[] items = self.files.items();
+    mut usize total = 0;
+    for (i in 0..items.len) {
+        total += items[i].data.len;
+    }
+    return total;
+}
+
+/// Attaches a copy of `data`. Returns `false` if the message would become too large to send.
+pub bool attach(mut ComposeState* self, string filename, string content_type, u8[] data) {
+    if (self.attached_bytes() + data.len > MAX_ATTACHED_BYTES) return false;
+    mut u8[] copy;
+    if (data.len > 0) copy = mem.alloc_slice<u8>(self.arena, data.len) catch return false;
+    _ = bytes.copy(copy, data);
+    mut string kind = content_type;
+    if (kind.len == 0) kind = mmime.guess_content_type(filename);
+    return self.files.push(OutgoingFile {
+        filename: self.keep(filename),
+        content_type: self.keep(kind),
+        data: copy,
+    }).is_ok();
+}
+
+/// Attaches a file from disk; returns a status message.
+pub string attach_file(mut ComposeState* self, mut Allocator alloc, string file) {
+    string trimmed = str.trim(file);
+    if (trimmed.len == 0) return "Enter the path of a file to attach";
+    if (!fs.is_file(trimmed)) return "That file does not exist";
+    fs.Metadata meta = fs.metadata(trimmed) catch return "Could not read that file";
+    if ((meta.size as usize) > MAX_ATTACHED_BYTES) return "Attachments are limited to 14 MB per message";
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+    mut u8[] data = fs.read_all(trimmed, &mut tmp) catch return "Could not read that file";
+    if (!self.attach(path.file_name(trimmed), "", data)) return "Attachments are limited to 14 MB per message";
+    self.path_input.set_text("");
+    return fmt.format(alloc, "Attached {}", [fmt.s(path.file_name(trimmed))]) ?? "Attached";
+}
+
+/// The text to send: what was written, then the quoted original.
+pub string full_body(ComposeState* self, mut Allocator alloc) {
+    if (self.quote.len == 0) {
+        return fmt.format(alloc, "{}", [fmt.s(self.body.text())]) ?? "";
+    }
+    return fmt.format(alloc, "{}\n\n{}", [fmt.s(str.trim_end(self.body.text())), fmt.s(self.quote)]) ?? "";
+}
+
+/// Runs one chooser program; `false` when it is not installed.
+bool ask(mut Picker* p, string program, string[] args) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+    mut process.Command cmd = process.command(&mut tmp, program);
+    for (i in 0..args.len) {
+        _ = cmd.arg(args[i]);
+    }
+    process.Output out = cmd.output(&mut tmp) catch return false;
+    if (out.status.code == 127) return false;
+    if (out.status.success()) {
+        string chosen = str.trim(out.stdout_str());
+        if (chosen.len <= p.path.len) {
+            for (i in 0..chosen.len) {
+                p.path[i] = chosen[i];
+            }
+            p.len = chosen.len;
+        }
+    }
+    return true;
+}
+
+void pick_file(mut void* arg) {
+    mut Picker* p = arg as mut Picker*;
+    if (os.OS == "windows") {
+        _ = ask(p, "powershell", [
+            "-NoProfile", "-STA", "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
+        ]);
+    } else if (os.OS == "macos") {
+        _ = ask(p, "osascript", ["-e", "POSIX path of (choose file)"]);
+    } else if (!ask(p, "kdialog", ["--getopenfilename"])) {
+        if (!ask(p, "zenity", ["--file-selection"])) p.len = 0;
+    }
+    p.state.store(PICK_DONE, MemoryOrder.release);
+}
+
+/// Opens the system's file chooser.
+pub bool browse(mut ComposeState* self) {
+    if (self.picker != null) return true;
+    mut Picker* p = mem.create<Picker>(ctx.allocator) catch return false;
+    p.len = 0;
+    p.state.store(PICK_RUNNING, MemoryOrder.release);
+    mut HeapAllocator heap = HeapAllocator {};
+    mut thread.Thread t = thread.spawn(&mut heap, pick_file, p as mut void*) catch {
+        mem.destroy(ctx.allocator, p);
+        return false;
+    };
+    t.detach();
+    self.picker = p;
+    return true;
+}
+
+/// Attaches the file the chooser returned, once it has closed. Returns a status message then.
+pub Option<string> poll_picker(mut ComposeState* self, mut Allocator alloc) {
+    if (mut Picker* p = self.picker) {
+        if (p.state.load(MemoryOrder.acquire) != PICK_DONE) return none();
+        mut Option<string> result = none();
+        if (p.len > 0) result = some(self.attach_file(alloc, str.from_bytes(p.path[0..p.len])));
+        mem.destroy(ctx.allocator, p);
+        self.picker = null;
+        return result;
+    }
+    return none();
+}
+
+mut Element* small_button(LucideIcon icon, string label, Action act, Theme* t) {
+    return ui.row()
+        .height(28.0)
+        .padding_xy(10.0, 0.0)
+        .gap(6.0)
+        .align_center()
+        .background(t.control)
+        .hover(Visual.new().with_background(t.control_hover))
+        .border(1.0, t.border)
+        .rounded(6.0)
+        .cursor(CursorIcon.Pointer)
+        .selectable(false)
+        .shrink(0.0)
+        .on_click_action(act)
+        .children([
+            icons.lucide_styled(icon, 13.0, t.text_muted, 2.0).shrink(0.0),
+            ui.label(label).text_size(12.0).text_color(t.text).selectable(false).shrink(0.0),
+        ]);
+}
+
+/// The fields of the editor. `web_mode` hides the file controls: they would read the server's disk.
+pub mut Element* render_fields(mut ComposeState* self, bool web_mode, mut Cx* cx, Theme* t) {
+    mut Element* form = ui.column().full_width().gap(12.0);
+
+    _ = form.child(
+        ui.row().full_width().gap(8.0).align(Align.End).children([
+            ui.column().grow(1.0).min_width(0.0).child(
+                inputs.field("To", "", inputs.text_field(&mut self.to_input).full_width())
+            ),
+            small_button(LucideIcon.Users, "Cc / Bcc", Action { kind: ACT_TOGGLE_CC }, t),
+        ])
+    );
+    if (self.show_cc) {
+        _ = form.child(inputs.field("Cc", "", inputs.text_field(&mut self.cc_input).full_width()));
+        _ = form.child(inputs.field("Bcc", "", inputs.text_field(&mut self.bcc_input).full_width()));
+    }
+    _ = form.child(inputs.field("Subject", "", inputs.text_field(&mut self.subject_input).full_width()));
+    _ = form.child(inputs.field("Message", "", uic.text_area(&mut self.body, 240.0)));
+
+    OutgoingFile[] files = self.files.items();
+    for (i in 0..files.len) {
+        string name = cx.fmt("{} ({} KB)", [fmt.s(files[i].filename), fmt.u((files[i].data.len / 1024) as u64)]);
+        _ = form.child(
+            ui.row().full_width().gap(8.0).align_center().children([
+                icons.lucide_styled(LucideIcon.Paperclip, 13.0, t.text_muted, 2.0).shrink(0.0),
+                ui.label(name).text_size(12.5).text_color(t.text).grow(1.0).min_width(0.0).truncate().selectable(false),
+                small_button(LucideIcon.X, "Remove", Action { kind: ACT_REMOVE_FILE, data: i as u64 }, t),
+            ])
+        );
+    }
+    if (!web_mode) {
+        _ = form.child(
+            ui.row().full_width().gap(8.0).align_center().children([
+                small_button(LucideIcon.Paperclip, "Attach file...", Action { kind: ACT_BROWSE }, t),
+                ui.column().grow(1.0).min_width(0.0).child(inputs.text_field(&mut self.path_input).full_width()),
+                small_button(LucideIcon.Plus, "Attach path", Action { kind: ACT_ATTACH_PATH }, t),
+            ])
+        );
+    }
+
+    if (self.quote.len > 0) {
+        mut Element* quoted = ui.column()
+            .full_width()
+            .padding(12.0)
+            .gap(2.0)
+            .background(t.background)
+            .border(1.0, t.border)
+            .rounded(8.0);
+        _ = quoted.child(
+            ui.row().full_width().gap(8.0).align_center().children([
+                ui.label("Quoted below your message").text_size(11.5).text_color(t.text_muted).grow(1.0).selectable(false),
+                small_button(LucideIcon.X, "Don't include", Action { kind: ACT_DROP_QUOTE }, t),
+            ])
+        );
+        // A preview of the start is enough; all of it is sent.
+        mut str.SplitIter lines = str.split(self.quote, "\n");
+        for (_ in 0..(12 as usize)) {
+            Option<string> line = lines.next();
+            if (line.is_none()) break;
+            _ = quoted.child(
+                ui.label(line.unwrap()).text_size(12.0).text_color(t.text_muted).full_width().truncate()
+            );
+        }
+        _ = form.child(quoted);
+    }
+    return form;
+}
+
+test "compose keeps context, limits attachments and appends the quote" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-compose").unwrap();
+    defer tmp.cleanup();
+
+    mut ComposeState c = create(&mut arena);
+    defer c.destroy();
+    c.begin("a@b.nl", "", "Re: x", "On Monday:\n> hi\n", "m@x", "<m@x>");
+    c.body.set_text("Sure.\n\n");
+    string body = c.full_body(&mut arena);
+    assert_eq(body, "Sure.\n\nOn Monday:\n> hi\n");
+
+    tmp.write_file("note.txt", str.as_bytes("hello")).unwrap();
+    string joined = tmp.join(&mut arena, "note.txt").unwrap();
+    _ = c.attach_file(&mut arena, joined);
+    assert_eq(c.files.len(), 1 as usize);
+    assert_eq(c.files.items()[0].content_type, "text/plain");
+
+    mut u8[] big = mem.alloc_slice<u8>(&mut arena, 15 * 1024 * 1024).unwrap();
+    bool accepted = c.attach("big.bin", "", big);
+    assert(!accepted);
+    c.clear();
+    assert_eq(c.files.len(), 0 as usize);
+    assert_eq(c.quote, "");
+}
