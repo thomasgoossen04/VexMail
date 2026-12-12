@@ -93,6 +93,7 @@ if [ "$TARGET_OS" != "$HOST_OS" ]; then
         -DGGML_NATIVE=OFF
         -DGGML_VULKAN=OFF
         -DGGML_METAL=OFF
+        -DGGML_BLAS=OFF
     )
 fi
 

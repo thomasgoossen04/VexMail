@@ -25,7 +25,10 @@ endif()
 # - macOS: Metal (Apple Silicon / AMD)
 # - Linux / Windows: Vulkan (supports both iGPU and dedicated NVIDIA/AMD/Intel GPUs)
 if(APPLE)
-    set(GGML_METAL ON CACHE BOOL "" FORCE)
+    # Metal needs Apple's SDK: a cross build from Linux (a compile check only) stays on the CPU.
+    if(NOT CMAKE_CROSSCOMPILING)
+        set(GGML_METAL ON CACHE BOOL "" FORCE)
+    endif()
 else()
     find_package(Vulkan QUIET COMPONENTS glslc)
     find_package(SPIRV-Headers QUIET)
@@ -68,7 +71,7 @@ if(TARGET ggml-vulkan)
         list(APPEND LINK_LINES "-Wl,--allow-shlib-undefined")
     endif()
 endif()
-if(APPLE)
+if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     # These libraries are built by Apple clang but linked by zig: add what clang would have linked by
     # itself (`@available` in the Metal backend needs its runtime library).
     execute_process(COMMAND ${CMAKE_C_COMPILER} -print-file-name=libclang_rt.osx.a

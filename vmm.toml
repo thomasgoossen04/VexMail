@@ -1,9 +1,10 @@
 [package]
 name = "VexMail"
 version = "0.2.1"
-# 0.2.15: feature-gated C++ sources, the native HTML renderer (`uic` feature `html`) and the
-# `window.__vxSync` hook webmail uses to show new mail.
-vex = ">=0.2.15"
+# 0.2.15 has feature-gated C++ sources, the native HTML renderer (`uic` feature `html`) and the
+# `window.__vxSync` hook webmail uses to show new mail. 0.2.16 matches module files by exact name, which
+# the macOS build needs.
+vex = ">=0.2.16"
 vex_packages = ["app", "mail", "web"]
 
 [dependencies]
