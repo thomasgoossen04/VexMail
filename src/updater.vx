@@ -1,0 +1,638 @@
+/// Keeps VexMail current. Once a day it reads a signed feed from the latest GitHub release; a new version is
+/// downloaded on request, checked against the signature, and installed the way this copy was installed.
+module updater;
+
+import std.collections.list.List;
+import std.core.*;
+import std.crypto.ed25519;
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.encoding.hex;
+import std.fmt;
+import std.fs;
+import std.http.client;
+import std.io;
+import std.mem;
+import std.mem.Allocator;
+import std.mem.arena_allocator.ArenaAllocator;
+import std.mem.heap_allocator.HeapAllocator;
+import std.net;
+import std.os;
+import std.path;
+import std.process;
+import std.string as str;
+import std.string.builder;
+import std.string.builder.StringBuilder;
+import std.sync;
+import std.sync.Channel;
+import std.testing;
+import std.thread;
+import std.time;
+import std.archive.zip;
+import signed;
+import update;
+import update.client as update_client;
+import update.manifest;
+
+/// How this copy got here, which decides how a new one is installed.
+pub enum InstallKind {
+    /// A build from source, or anything else we must not replace.
+    Unmanaged,
+    Arch,
+    Deb,
+    Rpm,
+    AppImage,
+    Windows,
+    Macos,
+}
+
+/// The feed of each kind of install: its product name and file name suffix.
+pub string kind_name(InstallKind kind) {
+    match (kind) {
+        InstallKind.Arch => return "arch",
+        InstallKind.Deb => return "deb",
+        InstallKind.Rpm => return "rpm",
+        InstallKind.AppImage => return "appimage",
+        InstallKind.Windows => return "windows",
+        InstallKind.Macos => return "macos",
+        InstallKind.Unmanaged => return "",
+    }
+}
+
+/// The manifest, so the version checked against is the one the installers are built with.
+string MANIFEST = @embed("../vmm.toml");
+/// The public half of the release key: only feeds signed with its private half are believed.
+pub string RELEASE_KEYS = @embed("../packaging/update-keys.json");
+
+pub string RELEASES = "https://github.com/thomasgoossen04/VexMail/releases";
+
+/// The version of this build.
+pub string app_version() {
+    Option<str.Pair> key = str.split_once(MANIFEST, "version = \"");
+    if (key.is_some()) {
+        Option<str.Pair> value = str.split_once(key.unwrap().second, "\"");
+        if (value.is_some()) return value.unwrap().first;
+    }
+    return "0.0.0";
+}
+
+/// Whether a command runs and succeeds.
+bool succeeds(mut Allocator alloc, string program, string[] args) {
+    mut process.Command cmd = process.command(alloc, program);
+    for (i in 0..args.len) {
+        _ = cmd.arg(args[i]);
+    }
+    process.Output out = cmd.output(alloc) catch return false;
+    return out.status.success();
+}
+
+/// Works out how the running program was installed.
+pub InstallKind detect(mut Allocator alloc, string exe) {
+    if (os.OS == "windows") {
+        if (str.contains(exe, "\\Programs\\VexMail\\")) return InstallKind.Windows;
+        return InstallKind.Unmanaged;
+    }
+    if (os.OS == "macos") {
+        if (str.contains(exe, ".app/Contents/MacOS/")) return InstallKind.Macos;
+        return InstallKind.Unmanaged;
+    }
+    if (os.env("APPIMAGE").is_some()) return InstallKind.AppImage;
+    // Only the copy a package put here is replaced: not one built from source.
+    if (!str.starts_with(exe, "/opt/vexmail/")) return InstallKind.Unmanaged;
+    if (succeeds(alloc, "pacman", ["-Qo", exe])) return InstallKind.Arch;
+    if (succeeds(alloc, "dpkg", ["-S", exe])) return InstallKind.Deb;
+    if (succeeds(alloc, "rpm", ["-qf", exe])) return InstallKind.Rpm;
+    return InstallKind.Unmanaged;
+}
+
+pub u32 STATE_IDLE = 0;
+pub u32 STATE_AVAILABLE = 1;
+pub u32 STATE_DOWNLOADING = 2;
+/// Downloaded and verified; installing needs the user's say-so.
+pub u32 STATE_READY = 3;
+pub u32 STATE_INSTALLING = 4;
+/// Installed: restart to run the new version.
+pub u32 STATE_INSTALLED = 5;
+
+enum UpdateCmd {
+    Check,
+    Download,
+    Install,
+    Stop,
+}
+
+pub struct Settings {
+    pub InstallKind kind;
+    /// The running executable, as it was at startup.
+    pub string exe;
+    pub string version;
+    /// Where the signed feed is.
+    pub string feed_url;
+    pub string keys_json;
+    /// A writable directory for downloads.
+    pub string data_dir;
+}
+
+struct Shared {
+    Settings settings;
+    Channel<UpdateCmd> ch;
+    atomic<u32> state;
+    atomic<u32> percent;
+    atomic<bool> enabled;
+    atomic<bool> stopping;
+    /// Bumped when `error` or `version` changed.
+    atomic<u64> revision;
+    sync.Lock lock;
+    u8[64] version;
+    usize version_len;
+    u8[200] error;
+    usize error_len;
+    /// The downloaded installer, for the restart script.
+    u8[1024] file_path;
+    usize file_len;
+}
+
+struct Progress : client.Progress {
+    mut Shared* shared;
+}
+
+bool progress(mut Progress* self, u64 done, Option<u64> total) {
+    if (total.is_some() && total.unwrap() > 0) {
+        self.shared.percent.store((done * 100 / total.unwrap()) as u32, MemoryOrder.release);
+    }
+    return !self.shared.stopping.load(MemoryOrder.acquire);
+}
+
+pub struct Updater {
+    mut Shared* shared;
+    mut Allocator alloc;
+    Option<thread.Thread> handle;
+}
+
+/// What the window shows about updates.
+pub struct UpdateStatus {
+    pub u32 state;
+    /// Download progress, 0 to 100.
+    pub u32 percent;
+    pub string version;
+    pub string error;
+}
+
+void set_text(mut u8[] into, mut usize* len, string text) {
+    mut usize n = text.len;
+    if (n > into.len) n = into.len;
+    for (i in 0..n) {
+        into[i] = text[i];
+    }
+    *len = n;
+}
+
+void set_error(mut Shared* sh, string text) {
+    mut sync.Lock* lock = &mut sh.lock;
+    lock.lock();
+    defer lock.unlock();
+    set_text(&mut sh.error, &mut sh.error_len, text);
+    _ = sh.revision.add(1);
+}
+
+void set_version(mut Shared* sh, string text) {
+    mut sync.Lock* lock = &mut sh.lock;
+    lock.lock();
+    defer lock.unlock();
+    set_text(&mut sh.version, &mut sh.version_len, text);
+    _ = sh.revision.add(1);
+}
+
+/// The downloaded installer: the one file inside the staged archive.
+Option<string> staged_file(mut Allocator alloc, string dir) {
+    mut List<fs.DirEntry> entries = fs.list_dir(dir, alloc) catch return none();
+    fs.DirEntry[] names = entries.items();
+    for (i in 0..names.len) {
+        mut StringBuilder sb = builder.create(alloc);
+        _ = path.join(&mut sb, dir, names[i].name);
+        string full = sb.finish();
+        if (fs.is_file(full)) return some(full);
+        if (fs.is_dir(full)) {
+            Option<string> inner = staged_file(alloc, full);
+            if (inner.is_some()) return inner;
+        }
+    }
+    return none();
+}
+
+update_client.Config client_config(Settings* s, mut Allocator alloc, signed.Keyring keys) {
+    return update_client.Config {
+        product: fmt.format(alloc, "vexmail-{}", [fmt.s(kind_name(s.kind))]) ?? "vexmail",
+        version: s.version,
+        feed_url: s.feed_url,
+        keys: keys,
+        data_dir: s.data_dir,
+    };
+}
+
+/// Runs one command for the install; returns a message when it failed.
+Option<string> run_install(mut Allocator alloc, string program, string[] args) {
+    mut process.Command cmd = process.command(alloc, program);
+    for (i in 0..args.len) {
+        _ = cmd.arg(args[i]);
+    }
+    process.Output out = cmd.output(alloc) catch return some("Could not start the installer");
+    if (out.status.success()) return none();
+    // pkexec: 126 is a dismissed password prompt, 127 not authorised.
+    if (out.status.code == 126 || out.status.code == 127) return some("Update cancelled");
+    return some("The package manager could not install the update");
+}
+
+/// Installs a downloaded package or AppImage. Windows and macOS are installed by the restart script, once
+/// VexMail has quit.
+Option<string> install(mut Allocator alloc, Settings* s, string file) {
+    match (s.kind) {
+        InstallKind.Arch => return run_install(alloc, "pkexec", ["pacman", "-U", "--noconfirm", file]),
+        InstallKind.Deb => return run_install(alloc, "pkexec", ["apt-get", "install", "-y", file]),
+        InstallKind.Rpm => return run_install(alloc, "pkexec", ["rpm", "-U", file]),
+        InstallKind.AppImage => {
+            Option<string> target = os.env("APPIMAGE");
+            if (target.is_none()) return some("Cannot find the AppImage to replace");
+            string next = fmt.format(alloc, "{}.new", [fmt.s(target.unwrap())]) ?? "";
+            mut u8[] bytes = fs.read_all(file, alloc) catch return some("Could not read the download");
+            if (fs.write_file(next, bytes).is_err()) return some("The AppImage's folder is not writable");
+            if (fs.set_executable(next, true).is_err() || fs.rename(next, target.unwrap()).is_err()) {
+                _ = fs.remove(next);
+                return some("Could not replace the AppImage");
+            }
+            return none();
+        }
+        else => return none(),
+    }
+}
+
+void update_loop(mut void* arg) {
+    mut Shared* sh = arg as mut Shared*;
+    mut HeapAllocator heap = HeapAllocator {};
+    // What a check found and a download fetched live as long as the thread.
+    mut ArenaAllocator kept = ArenaAllocator { child: &mut heap };
+    defer kept.destroy();
+    mut Channel<UpdateCmd>* ch = &mut sh.ch;
+    signed.Keyring keys = signed.parse_keyring(sh.settings.keys_json, &mut kept) catch return;
+    mut update_client.Release newest = update_client.Release {};
+    mut string file = "";
+    mut bool first = true;
+
+    while (!sh.stopping.load(MemoryOrder.acquire)) {
+        mut time.Duration wait = time.from_secs(24 * 3600);
+        if (first) wait = time.from_ms(0);
+        mut UpdateCmd cmd = UpdateCmd.Check;
+        Result<UpdateCmd, sync.ChannelError> got = ch.recv_timeout(wait);
+        if (got.is_ok()) {
+            cmd = got.unwrap();
+        } else if (got.unwrap_err() != sync.ChannelError.Timeout) {
+            break;
+        }
+        first = false;
+
+        u32 state = sh.state.load(MemoryOrder.acquire);
+        match (cmd) {
+            UpdateCmd.Stop => {
+                sh.stopping.store(true, MemoryOrder.release);
+            }
+            UpdateCmd.Check => {
+                // A download already chosen is not swapped under the user's feet.
+                if (!sh.enabled.load(MemoryOrder.acquire) || state > STATE_AVAILABLE) continue;
+                mut update_client.Client c = update_client.create(client_config(&sh.settings, &mut kept, keys), &mut kept);
+                // Being offline, or a feed that does not verify, is not worth interrupting for.
+                update_client.Check found = c.check(&mut kept) catch continue;
+                match (found) {
+                    update_client.Check.Available { release } => {
+                        newest = release;
+                        set_version(sh, release.version);
+                        sh.state.store(STATE_AVAILABLE, MemoryOrder.release);
+                    }
+                    update_client.Check.UpToDate => {}
+                }
+            }
+            UpdateCmd.Download => {
+                if (state != STATE_AVAILABLE) continue;
+                sh.percent.store(0, MemoryOrder.release);
+                sh.state.store(STATE_DOWNLOADING, MemoryOrder.release);
+                mut update_client.Client c = update_client.create(client_config(&sh.settings, &mut kept, keys), &mut kept);
+                mut Progress watch = Progress { shared: sh };
+                Result<update_client.Staged, update.Error> staged = c.stage(&newest, &mut watch, &mut kept);
+                if (staged.is_ok()) {
+                    Option<string> found = staged_file(&mut kept, staged.unwrap().dir);
+                    if (found.is_some()) {
+                        file = found.unwrap();
+                        sh.state.store(STATE_READY, MemoryOrder.release);
+                        continue;
+                    }
+                    set_error(sh, "The download did not contain an installer");
+                } else {
+                    set_error(sh, "The update could not be downloaded or did not verify");
+                }
+                sh.state.store(STATE_AVAILABLE, MemoryOrder.release);
+            }
+            UpdateCmd.Install => {
+                if (state != STATE_READY) continue;
+                sh.state.store(STATE_INSTALLING, MemoryOrder.release);
+                mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+                defer tmp.destroy();
+                Option<string> failed = install(&mut tmp, &sh.settings, file);
+                if (failed.is_some()) {
+                    sh.state.store(STATE_READY, MemoryOrder.release);
+                    set_error(sh, failed.unwrap());
+                } else {
+                    set_text(&mut sh.file_path, &mut sh.file_len, file);
+                    sh.state.store(STATE_INSTALLED, MemoryOrder.release);
+                }
+            }
+        }
+    }
+}
+
+/// Starts checking for updates. All strings in `settings` must outlive the updater.
+pub Result<Updater, thread.ThreadError> start(mut Allocator alloc, Settings settings, bool enabled) {
+    mut Shared* sh = mem.create<Shared>(alloc) catch return err(thread.ThreadError.OutOfMemory);
+    sh.settings = settings;
+    sh.ch = sync.create_channel<UpdateCmd>(alloc, 8) catch return err(thread.ThreadError.OutOfMemory);
+    sh.lock = sync.create_lock(alloc) catch return err(thread.ThreadError.OutOfMemory);
+    sh.state.store(STATE_IDLE, MemoryOrder.relaxed);
+    sh.percent.store(0, MemoryOrder.relaxed);
+    sh.enabled.store(enabled, MemoryOrder.relaxed);
+    sh.stopping.store(false, MemoryOrder.relaxed);
+    sh.revision.store(0, MemoryOrder.relaxed);
+    sh.version_len = 0;
+    sh.error_len = 0;
+    sh.file_len = 0;
+    thread.Thread th = try thread.spawn(alloc, update_loop, sh as mut void*);
+    return ok(Updater { shared: sh, alloc: alloc, handle: some(th) });
+}
+
+/// Turns the daily check on or off; turning it on checks now.
+pub void set_enabled(Updater* self, bool on) {
+    bool was = self.shared.enabled.load(MemoryOrder.acquire);
+    if (was == on) return;
+    self.shared.enabled.store(on, MemoryOrder.release);
+    if (on) _ = self.shared.ch.try_send(UpdateCmd.Check);
+}
+
+pub void download(Updater* self) {
+    _ = self.shared.ch.try_send(UpdateCmd.Download);
+}
+
+pub void apply(Updater* self) {
+    _ = self.shared.ch.try_send(UpdateCmd.Install);
+}
+
+pub u64 revision(Updater* self) {
+    return self.shared.revision.load(MemoryOrder.acquire);
+}
+
+/// The current state, with its texts copied into `version_out` and `error_out`.
+pub UpdateStatus status(mut Updater* self, mut u8[] version_out, mut u8[] error_out) {
+    mut Shared* sh = self.shared;
+    mut sync.Lock* lock = &mut sh.lock;
+    lock.lock();
+    defer lock.unlock();
+    mut usize v = sh.version_len;
+    if (v > version_out.len) v = version_out.len;
+    for (i in 0..v) {
+        version_out[i] = sh.version[i];
+    }
+    mut usize e = sh.error_len;
+    if (e > error_out.len) e = error_out.len;
+    for (i in 0..e) {
+        error_out[i] = sh.error[i];
+    }
+    return UpdateStatus {
+        state: sh.state.load(MemoryOrder.acquire),
+        percent: sh.percent.load(MemoryOrder.acquire),
+        version: str.from_bytes(version_out[0..v]),
+        error: str.from_bytes(error_out[0..e]),
+    };
+}
+
+/// Starts the new version once this process has quit, installing it first on Windows and macOS. Call it,
+/// then exit.
+pub bool restart(mut Updater* self, mut Allocator alloc) {
+    Settings s = self.shared.settings;
+    string pid = fmt.format(alloc, "{}", [fmt.i(process.current_pid())]) ?? "";
+    string file = str.from_bytes(self.shared.file_path[0..self.shared.file_len]);
+    match (s.kind) {
+        InstallKind.Windows => {
+            mut StringBuilder sb = builder.create(alloc);
+            _ = path.join(&mut sb, s.data_dir, "update.cmd");
+            string script = sb.finish();
+            string text = fmt.format(
+                alloc,
+                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {}\" | find \"{}\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n\"{}\" /S\r\nstart \"\" \"{}\"\r\n",
+                [fmt.s(pid), fmt.s(pid), fmt.s(file), fmt.s(s.exe)],
+            ) ?? "";
+            if (fs.write_file(script, str.as_bytes(text)).is_err()) return false;
+            return spawn_detached(alloc, "cmd", ["/C", script]);
+        }
+        InstallKind.Macos => {
+            Option<usize> at = str.find(s.exe, ".app/Contents/MacOS/");
+            if (at.is_none()) return false;
+            string app = str.slice(s.exe, 0, at.unwrap() + 4);
+            string text = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; m=$(mktemp -d); if hdiutil attach -nobrowse -readonly -mountpoint \"$m\" \"$2\"; then rm -rf \"$3.old\"; if mv \"$3\" \"$3.old\"; then ditto \"$m/VexMail.app\" \"$3\" && rm -rf \"$3.old\" || mv \"$3.old\" \"$3\"; fi; hdiutil detach \"$m\"; fi; open \"$3\"";
+            return spawn_detached(alloc, "/bin/sh", ["-c", text, "sh", pid, file, app]);
+        }
+        else => {
+            mut string target = s.exe;
+            match (s.kind) {
+                InstallKind.AppImage => {
+                    target = os.env("APPIMAGE") ?? s.exe;
+                }
+                else => {}
+            }
+            return spawn_detached(alloc, "/bin/sh", [
+                "-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"", "sh", pid, target,
+            ]);
+        }
+    }
+}
+
+bool spawn_detached(mut Allocator alloc, string program, string[] args) {
+    mut process.Command cmd = process.command(alloc, program);
+    for (i in 0..args.len) {
+        _ = cmd.arg(args[i]);
+    }
+    cmd.stdin_mode(process.Stdio.Null);
+    cmd.stdout_mode(process.Stdio.Null);
+    cmd.stderr_mode(process.Stdio.Null);
+    return cmd.spawn().is_ok();
+}
+
+/// Whether applying means only restarting (the script installs), rather than installing first.
+pub bool installs_on_restart(Updater* self) {
+    match (self.shared.settings.kind) {
+        InstallKind.Windows => return true,
+        InstallKind.Macos => return true,
+        else => return false,
+    }
+}
+
+pub void stop(mut Updater* self) {
+    self.shared.stopping.store(true, MemoryOrder.release);
+    _ = self.shared.ch.try_send(UpdateCmd.Stop);
+    self.shared.ch.close();
+    if (self.handle.is_some()) {
+        mut thread.Thread th = self.handle.take().unwrap();
+        th.join();
+    }
+    self.shared.ch.destroy();
+    self.shared.lock.destroy();
+    mem.destroy(self.alloc, self.shared);
+}
+
+/// Serves a feed and an archive over HTTP to whoever asks, until the listener closes.
+struct FeedServer {
+    net.TcpListener listener;
+    string feed;
+    u8[] archive;
+    usize requests;
+}
+
+void serve_feed(mut void* arg) {
+    mut FeedServer* srv = arg as mut FeedServer*;
+    for (_ in 0..srv.requests) {
+        mut net.TcpStream conn = srv.listener.accept() catch return;
+        defer conn.close();
+        mut u8[4096] request = [];
+        usize n = conn.read(&mut request) catch continue;
+        bool wants_feed = str.contains(str.from_bytes(request[0..n]), "GET /feed.json");
+        mut u8[160] head = [];
+        mut usize length = srv.archive.len;
+        if (wants_feed) length = srv.feed.len;
+        _ = io.write_str(&mut conn, fmt.bufprint(&mut head, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", [fmt.u(length as u64)]));
+        if (wants_feed) {
+            _ = io.write_str(&mut conn, srv.feed);
+        } else {
+            _ = io.write_all(&mut conn, srv.archive);
+        }
+    }
+}
+
+/// A signed feed offering `version` as the archive at `url`.
+string test_feed(mut Allocator alloc, u8[64] secret, string version, string url, u8[] archive) {
+    sha256.Digest digest = sha256.hash(archive);
+    mut u8[64] hex_buf = [];
+    manifest.Asset[] assets = [manifest.Asset {
+        os: os.OS, arch: os.ARCH, url: url, sha256: hex.encode(&digest.bytes, &mut hex_buf),
+        size: archive.len as u64, format: "zip",
+    }];
+    manifest.Manifest m = manifest.Manifest {
+        kind: manifest.KIND, product: "vexmail-arch", channel: "stable", version: version,
+        not_after: time.unix_time().as_secs() as i64 + 3600, assets: assets,
+    };
+    string payload = m.to_json(alloc).unwrap();
+    signed.Envelope env = signed.sign(str.as_bytes(payload), secret, "test", alloc).unwrap();
+    return signed.to_json(&env, alloc).unwrap();
+}
+
+/// Waits until the updater reaches `state`, or gives up after a few seconds.
+bool reaches(mut Updater* up, u32 state) {
+    mut u8[64] version = [];
+    mut u8[200] error = [];
+    for (_ in 0..500) {
+        if (up.status(&mut version, &mut error).state == state) return true;
+        time.sleep(time.from_ms(10));
+    }
+    return false;
+}
+
+test "a newer signed release is offered, downloaded and verified; a forged one is not" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-update").unwrap();
+    defer tmp.cleanup();
+
+    mut ed25519.KeyPair ours = ed25519.generate().unwrap();
+    mut ed25519.KeyPair theirs = ed25519.generate().unwrap();
+    string public_key = base64.encode_alloc(&mut arena, ours.public[0..32], base64.Variant.Standard).unwrap();
+    string keys = fmt.format(&mut arena, "{{\"keys\":[{{\"id\":\"test\",\"public_key\":\"{}\",\"not_after\":0}}],\"threshold\":0}}", [fmt.s(public_key)]).unwrap();
+
+    mut StringBuilder zipped = builder.create(&mut arena);
+    mut zip.Writer w = zip.writer(&mut arena, &mut zipped);
+    w.add_file("vexmail.pkg", str.as_bytes("the new package"), zip.FileOptions {}).unwrap();
+    w.finish().unwrap();
+    w.destroy();
+    u8[] archive = str.as_bytes(zipped.view());
+
+    for (forged in 0..2) {
+        mut FeedServer srv = FeedServer {
+            listener: net.listen(net.socket_addr(net.localhost_v4(), 0)).unwrap(),
+            archive: archive,
+            requests: 2 - forged as usize,
+        };
+        u16 port = srv.listener.local_addr().unwrap().port;
+        string base = fmt.format(&mut arena, "http://127.0.0.1:{}", [fmt.u(port as u64)]).unwrap();
+        string url = fmt.format(&mut arena, "{}/asset.zip", [fmt.s(base)]).unwrap();
+        mut u8[64] secret = ours.secret;
+        if (forged == 1) secret = theirs.secret;
+        srv.feed = test_feed(&mut arena, secret, "99.0.0", url, archive);
+        mut thread.Thread server = thread.spawn(&mut heap, serve_feed, (&mut srv) as mut void*).unwrap();
+
+        Settings settings = Settings {
+            kind: InstallKind.Arch,
+            exe: "/opt/vexmail/VexMail",
+            version: app_version(),
+            feed_url: fmt.format(&mut arena, "{}/feed.json", [fmt.s(base)]).unwrap(),
+            keys_json: keys,
+            data_dir: fmt.format(&mut arena, "{}/{}", [fmt.s(tmp.path()), fmt.u(forged as u64)]).unwrap(),
+        };
+        mut Updater up = start(&mut heap, settings, true).unwrap();
+        if (forged == 0) {
+            bool offered = reaches(&mut up, STATE_AVAILABLE);
+            assert(offered);
+            mut u8[64] version_buf = [];
+            mut u8[200] error_buf = [];
+            UpdateStatus found = up.status(&mut version_buf, &mut error_buf);
+            assert_eq(found.version, "99.0.0");
+            up.download();
+            bool ready = reaches(&mut up, STATE_READY);
+            assert(ready);
+            server.join();
+        } else {
+            server.join();
+            time.sleep(time.from_ms(300));
+            bool offered = reaches(&mut up, STATE_AVAILABLE);
+            assert(!offered);
+        }
+        up.stop();
+        srv.listener.close();
+    }
+}
+
+test "install kind and version come from where and what we are" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    InstallKind built = detect(&mut arena, "/home/me/VexMail/target/release/VexMail");
+    assert_eq(kind_name(built), "");
+    string version = app_version();
+    assert(version.len >= 5 && version != "0.0.0");
+}
+
+test "installing an AppImage replaces the old file with an executable new one" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+    mut testing.TempDir tmp = testing.temp_dir(&mut arena, "vexmail-appimage").unwrap();
+    defer tmp.cleanup();
+    tmp.write_file("VexMail.AppImage", str.as_bytes("old")).unwrap();
+    tmp.write_file("download", str.as_bytes("new version")).unwrap();
+    string target = tmp.join(&mut arena, "VexMail.AppImage").unwrap();
+    string download = tmp.join(&mut arena, "download").unwrap();
+
+    _ = os.set_env("APPIMAGE", target);
+    Settings settings = Settings { kind: InstallKind.AppImage, exe: target };
+    Option<string> failed = install(&mut arena, &settings, download);
+    _ = os.unset_env("APPIMAGE");
+
+    assert(failed.is_none());
+    string now = fs.read_string(target, &mut arena).unwrap();
+    assert_eq(now, "new version");
+    u32 mode = fs.permissions(target).unwrap();
+    assert((mode & 0x40) != 0);
+}

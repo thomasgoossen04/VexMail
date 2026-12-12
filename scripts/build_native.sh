@@ -26,6 +26,7 @@ fi
 # The C++ here is linked into the executable by Vex's compiler, so it must share its C++ runtime: zig's
 # libc++ unless VEX_CC picks another compiler. (macOS keeps Apple clang, which also uses libc++ and
 # can build the Metal backend.)
+# macOS ships bash 3.2, where expanding an empty array under `set -u` is an error: hence `${a[@]+...}`.
 EXTRA_CMAKE=()
 find_zig() {
     echo "${ZIG_BIN:-$(command -v zig || ls -1 "$HOME"/.vex/toolchain/zig-*/zig 2>/dev/null | head -n1 || true)}"
@@ -96,9 +97,9 @@ if [ "$TARGET_OS" != "$HOST_OS" ]; then
 fi
 
 echo "[build_native] Configuring CMake ($TARGET_OS-$TARGET_ARCH)..."
-cmake -S "$ROOT_DIR/native" -B "$BUILD_DIR" "${GEN_ARGS[@]}" \
+cmake -S "$ROOT_DIR/native" -B "$BUILD_DIR" ${GEN_ARGS[@]+"${GEN_ARGS[@]}"} \
     -DCMAKE_BUILD_TYPE=Release \
-    "${EXTRA_CMAKE[@]}"
+    ${EXTRA_CMAKE[@]+"${EXTRA_CMAKE[@]}"}
 
 echo "[build_native] Building ai_bridge..."
 cmake --build "$BUILD_DIR" --target ai_bridge -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"

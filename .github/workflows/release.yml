@@ -1,4 +1,7 @@
-# Builds installers and publishes a GitHub Release on pushes to `main`:
+# Builds installers and publishes a GitHub Release on pushes to `main`. Run by hand on another branch, it only
+# builds (nothing is published).
+# The release also carries the signed feeds installed copies update from; signing needs the repository secret
+# VEXMAIL_UPDATE_KEY (the key file whose public half is packaging/update-keys.json).
 #   Windows: VexMail-<ver>-windows-x86_64-setup.exe (NSIS, cross-built on Linux)
 #   Linux:   .deb, .rpm, Arch .pkg.tar.zst and an AppImage
 #   macOS:   VexMail-<ver>-macos-aarch64.dmg (built on a Mac; a failure there does not block the release)
@@ -143,7 +146,7 @@ jobs:
   publish:
     name: Publish release
     needs: [linux-windows, macos]
-    if: ${{ !cancelled() && needs.linux-windows.result == 'success' }}
+    if: ${{ !cancelled() && needs.linux-windows.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout VexMail
@@ -155,6 +158,35 @@ jobs:
           pattern: installers-*
           path: dist
           merge-multiple: true
+
+      - name: Build the feed signing tool
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VEX_CC: zig
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vex"
+          gh release download --repo thomasgoossen04/Vex --pattern 'vex-*-x86_64-linux.tar.gz' --dir "$RUNNER_TEMP/vex"
+          tar -xzf "$RUNNER_TEMP/vex"/vex-*-x86_64-linux.tar.gz -C "$RUNNER_TEMP/vex" --strip-components=1
+          "$RUNNER_TEMP/vex/bin/vex" toolchain install
+          cp -r "$RUNNER_TEMP/vex/share/vex/pkgs/update/tools/vxrelease" "$RUNNER_TEMP/vxrelease"
+          cd "$RUNNER_TEMP/vxrelease"
+          "$RUNNER_TEMP/vex/bin/vmm" build --release
+
+      - name: Sign the update feeds
+        env:
+          VEXMAIL_UPDATE_KEY: ${{ secrets.VEXMAIL_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VEXMAIL_UPDATE_KEY" ]; then
+            echo "::error::The VEXMAIL_UPDATE_KEY secret is missing: installed copies could not update." >&2
+            exit 1
+          fi
+          (umask 077 && printf '%s' "$VEXMAIL_UPDATE_KEY" > "$RUNNER_TEMP/update.key")
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' vmm.toml | head -n1)"
+          VXRELEASE="$RUNNER_TEMP/vxrelease/target/release/vxrelease" UPDATE_KEY="$RUNNER_TEMP/update.key" \
+            scripts/make_update_feeds.sh dist "$VER"
+          rm -f "$RUNNER_TEMP/update.key"
 
       - name: Publish GitHub Release
         env:

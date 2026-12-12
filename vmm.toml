@@ -1,6 +1,6 @@
 [package]
 name = "VexMail"
-version = "0.2.0"
+version = "0.2.1"
 # 0.2.15: feature-gated C++ sources, the native HTML renderer (`uic` feature `html`) and the
 # `window.__vxSync` hook webmail uses to show new mail.
 vex = ">=0.2.15"

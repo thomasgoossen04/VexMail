@@ -239,6 +239,8 @@ pub struct AppSettings {
     pub string theme_preset;
     pub bool onboarding_done;
     pub string default_inbox;
+    /// Look for a new VexMail release once a day.
+    pub bool auto_update_check;
     /// Minutes between automatic checks for new mail; 0 turns them off.
     pub u32 auto_refresh_minutes;
     pub u16 web_port;
@@ -295,6 +297,7 @@ pub AppSettings default_settings() {
         onboarding_done: false,
         default_inbox: "focus",
         auto_refresh_minutes: 1,
+        auto_update_check: true,
         web_port: 7425,
         web_bind: "127.0.0.1",
         web_secure_cookie: false,

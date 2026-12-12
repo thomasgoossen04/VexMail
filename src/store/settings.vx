@@ -169,6 +169,7 @@ pub Status<SettingsError> save(SettingsStore* self, mut Allocator alloc) {
     append_kv_bool(&mut sb, "onboarding_done", self.value.onboarding_done);
     append_kv_str(&mut sb, "default_inbox", self.value.default_inbox);
     append_kv_i64(&mut sb, "auto_refresh_minutes", self.value.auto_refresh_minutes as i64);
+    append_kv_bool(&mut sb, "auto_update_check", self.value.auto_update_check);
     append_kv_i64(&mut sb, "web_port", self.value.web_port as i64);
     append_kv_str(&mut sb, "web_bind", self.value.web_bind);
     append_kv_bool(&mut sb, "web_secure_cookie", self.value.web_secure_cookie);

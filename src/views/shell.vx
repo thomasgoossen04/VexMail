@@ -20,6 +20,7 @@ import std.bytes;
 import std.core.*;
 import std.fmt;
 import std.mem;
+import std.os;
 import std.sort;
 import std.mem.Allocator;
 import std.mem.arena_allocator.ArenaAllocator;
@@ -31,6 +32,7 @@ import std.thread;
 import std.time;
 import localtime;
 import reply;
+import app.ui as app_ui;
 import store.db.MailDb;
 import store.db;
 import store.settings;
@@ -44,6 +46,8 @@ import triage.rules;
 import triage.worker;
 import triage.worker.TriageWorker;
 import ui;
+import updater;
+import updater.Updater;
 import ui.color.Color;
 import ui.draw.DrawList;
 import ui.layout as ui_layout;
@@ -57,6 +61,7 @@ import ui.event.Key;
 import ui.event.Modifiers;
 import ui.font;
 import ui.style.Align;
+import ui.style.Length;
 import ui.style.Overflow;
 import ui.style.Visual;
 import ui.theme.Theme;
@@ -122,6 +127,9 @@ u32 ACT_CLEAR_MARKS = 27;
 u32 ACT_MOVE_INBOX = 28;
 u32 ACT_REPLY_ALL = 29;
 u32 ACT_FORWARD = 30;
+u32 ACT_UPDATE_DOWNLOAD = 31;
+u32 ACT_UPDATE_NOTES = 32;
+u32 ACT_UPDATE_RESTART = 33;
 
 f32 SIDEBAR_W = 224.0;
 f32 SIDEBAR_COLLAPSED_W = 54.0;
@@ -180,6 +188,13 @@ pub struct VexMailView : ui.View {
     pub bool system_dark;
     pub Option<TriageWorker> triage_worker;
     pub u64 last_worker_version;
+    /// Only for copies installed from a release.
+    pub Option<Updater> updater;
+    pub u8[64] update_version;
+    pub u8[200] update_error;
+    pub u64 update_revision;
+    /// The user asked for the restart that finishes an update.
+    pub bool restart_wanted;
     pub Option<SyncWorker> sync_worker;
     pub u64 last_sync_data;
     pub u64 last_sync_message;
@@ -444,6 +459,7 @@ pub VexMailView create(
         data_front: data_front,
         data_back: data_back,
         sync_worker: none(),
+        updater: none(),
         db: db,
         settings: st,
         config_dir: config_dir,
@@ -496,6 +512,7 @@ pub VexMailView create(
         v.sync_worker = some(sync_res.unwrap());
     }
     reload(&mut v);
+    if (!web_mode) start_updater(&mut v);
 
     Option<sync_outbox.RecoveredDraft> rec = sync_outbox.load_recovered_draft(data_dir, alloc);
     if (rec.is_some()) {
@@ -513,6 +530,10 @@ pub VexMailView create(
 
 /// Releases UI control, list buffers, and stops the background triage worker.
 pub void destroy(mut VexMailView* self) {
+    if (self.updater.is_some()) {
+        mut Updater up = self.updater.take().unwrap();
+        up.stop();
+    }
     if (self.sync_worker.is_some()) {
         mut SyncWorker sw = self.sync_worker.take().unwrap();
         sw.stop();
@@ -2203,18 +2224,8 @@ void handle_shortcuts(mut VexMailView* self, mut Cx* cx) {
     }
 }
 
-/// The manifest, so the version shown is the one the installers are built with.
-string MANIFEST = @embed("../../vmm.toml");
-
-/// "VexMail v<version>", from the first `version = "..."` line of `vmm.toml`.
 string version_label(mut Cx* cx) {
-    mut string version = "?";
-    var key = str.split_once(MANIFEST, "version = \"");
-    if (key.is_some()) {
-        var value = str.split_once(key.unwrap().second, "\"");
-        if (value.is_some()) version = value.unwrap().first;
-    }
-    return cx.fmt("VexMail v{}", [fmt.s(version)]);
+    return cx.fmt("VexMail v{}", [fmt.s(updater.app_version())]);
 }
 
 Option<string> selected_html(VexMailView* self) {
@@ -2298,6 +2309,149 @@ mut Element* render_link_dialog(mut VexMailView* self, mut Cx* cx, Theme* t) {
     );
 }
 
+/// Watches for new releases, unless this copy was built from source.
+void start_updater(mut VexMailView* self) {
+    string exe = os.current_exe(self.alloc) catch return;
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+    updater.InstallKind kind = updater.detect(&mut tmp, exe);
+    string name = updater.kind_name(kind);
+    if (name.len == 0) return;
+    // The feed is only believed if signed, so pointing elsewhere (for testing) is harmless.
+    mut string feed = os.env("VEXMAIL_UPDATE_FEED") ?? "";
+    if (feed.len == 0) {
+        feed = fmt.format(self.alloc, "{}/latest/download/feed-{}.json", [fmt.s(updater.RELEASES), fmt.s(name)]) ?? "";
+    }
+    updater.Settings settings = updater.Settings {
+        kind: kind,
+        exe: exe,
+        version: updater.app_version(),
+        feed_url: feed,
+        keys_json: updater.RELEASE_KEYS,
+        data_dir: fmt.format(self.alloc, "{}/updates", [fmt.s(self.data_dir)]) ?? self.data_dir,
+    };
+    var started = updater.start(ctx.allocator, settings, self.settings.value.auto_update_check);
+    if (started.is_ok()) self.updater = some(started.unwrap());
+}
+
+/// Quits so the restart script can start the new version.
+void restart_into_update(mut VexMailView* self) {
+    if (self.composing) autosave_compose(self);
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+    if (mut Updater* up = self.updater.as_mut_ptr()) {
+        if (!up.restart(&mut tmp)) {
+            self.restart_wanted = false;
+            self.status = "Could not restart: close VexMail and open it again";
+            return;
+        }
+    }
+    destroy(self);
+    os.exit(0);
+}
+
+void autosave_compose(mut VexMailView* self) {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
+    defer tmp.destroy();
+    mut u8[2048] to_b = [];
+    mut u8[2048] cc_b = [];
+    mut u8[2048] bcc_b = [];
+    mut u8[512] su_b = [];
+    sync_outbox.autosave_draft(
+        self.data_dir,
+        self.compose.to_input.copy_text(&mut to_b),
+        self.compose.cc_input.copy_text(&mut cc_b),
+        self.compose.bcc_input.copy_text(&mut bcc_b),
+        self.compose.subject_input.copy_text(&mut su_b),
+        self.compose.full_body(&mut tmp),
+        &mut tmp,
+    );
+}
+
+/// The banner offering an update, or `none` when there is nothing to offer.
+Option<mut Element*> render_update_banner(mut VexMailView* self, mut Cx* cx) {
+    bool on = self.settings.value.auto_update_check;
+    mut u32 state = updater.STATE_IDLE;
+    mut u32 percent = 0;
+    mut string version = "";
+    mut string error = "";
+    mut bool new_message = false;
+    mut bool by_script = false;
+    if (mut Updater* up = self.updater.as_mut_ptr()) {
+        up.set_enabled(on);
+        u64 revision = up.revision();
+        new_message = revision != self.update_revision;
+        updater.UpdateStatus now = up.status(&mut self.update_version, &mut self.update_error);
+        state = now.state;
+        percent = now.percent;
+        version = now.version;
+        error = now.error;
+        by_script = up.installs_on_restart();
+    }
+    if (new_message) {
+        if (mut Updater* up = self.updater.as_mut_ptr()) self.update_revision = up.revision();
+        if (error.len > 0) {
+            self.status = fmt.format(self.alloc, "{}", [fmt.s(error)]) ?? "Update failed";
+            self.restart_wanted = false;
+        }
+    }
+    if (self.restart_wanted && (state == updater.STATE_INSTALLED || (by_script && state == updater.STATE_READY))) {
+        restart_into_update(self);
+    }
+    if (state == updater.STATE_IDLE || (!on && state == updater.STATE_AVAILABLE)) return none();
+    if (state == updater.STATE_INSTALLING) {
+        return some(typography.muted("Installing the update...").selectable(false));
+    }
+    mut app_ui.UpdateBannerState banner = app_ui.UpdateBannerState {
+        available: true,
+        version: cx.fmt("{}", [fmt.s(version)]),
+        notes_url: "",
+        downloading: state == updater.STATE_DOWNLOADING,
+        progress: (percent as f32) / 100.0,
+        ready_to_restart: state == updater.STATE_READY || state == updater.STATE_INSTALLED,
+    };
+    return some(
+        app_ui.update_banner(
+            cx,
+            &mut banner,
+            Action { kind: ACT_UPDATE_DOWNLOAD },
+            Action { kind: ACT_UPDATE_NOTES },
+            Action { kind: ACT_UPDATE_RESTART },
+        )
+    );
+}
+
+void on_update_action(mut VexMailView* self, Action act) {
+    mut bool apply = false;
+    if (mut Updater* up = self.updater.as_mut_ptr()) {
+        if (act.kind == ACT_UPDATE_DOWNLOAD) {
+            up.download();
+        } else if (act.kind == ACT_UPDATE_RESTART) {
+            apply = true;
+        }
+    }
+    if (act.kind == ACT_UPDATE_NOTES) {
+        mut u8[200] url_buf = [];
+        mut u8[64] version_buf = [];
+        mut u8[200] error_buf = [];
+        if (mut Updater* up = self.updater.as_mut_ptr()) {
+            updater.UpdateStatus now = up.status(&mut version_buf, &mut error_buf);
+            string url = fmt.bufprint(&mut url_buf, "{}/tag/v{}", [fmt.s(updater.RELEASES), fmt.s(now.version)]);
+            if (!message_body.open_external(url)) self.status = "Could not open the browser";
+        }
+    }
+    if (apply) {
+        self.restart_wanted = true;
+        // Packages and AppImages install first (a password prompt); the others do it after quitting.
+        if (mut Updater* up = self.updater.as_mut_ptr()) {
+            if (!up.installs_on_restart()) up.apply();
+        }
+    }
+}
+
 /// Picks up what the sync thread did since the last frame. Returns whether stored mail changed.
 bool poll_sync(mut VexMailView* self) {
     u32 interval = self.settings.value.auto_refresh_minutes * 60;
@@ -2379,6 +2533,11 @@ pub mut Element* render(mut VexMailView* self, mut Cx* cx) {
             detail_panel,
         ]);
     content.style.overflow = Overflow.Scroll;
+    Option<mut Element*> update = render_update_banner(self, cx);
+    if (update.is_some()) {
+        content.style.height = Length.Auto;
+        content = ui.column().full_size().children([update.unwrap(), content.grow(1.0)]);
+    }
 
     string status_left = cx.fmt("{} · {} total", [fmt.s(self.status), fmt.u(self.entries.len() as u64)]);
     mut Element* bottom_bar = layout_shell.status_bar(
@@ -3032,7 +3191,9 @@ void run_connection_test(mut VexMailView* self) {
 }
 
 pub void on_action(mut VexMailView* self, Action act, mut Cx* cx) {
-    if (act.kind >= compose.ACT_TOGGLE_CC) {
+    if (act.kind >= ACT_UPDATE_DOWNLOAD && act.kind <= ACT_UPDATE_RESTART) {
+        on_update_action(self, act);
+    } else if (act.kind >= compose.ACT_TOGGLE_CC) {
         on_compose_action(self, act);
     } else if (act.kind >= message_body.ACT_OPEN_LINK) {
         on_message_action(self, act);
@@ -3084,22 +3245,7 @@ pub void on_action(mut VexMailView* self, Action act, mut Cx* cx) {
         select_message(self, act.data, cx);
     } else if (act.kind == ACT_TOGGLE_COMPOSE) {
         if (self.composing) {
-            mut HeapAllocator heap = HeapAllocator {};
-            mut ArenaAllocator tmp = ArenaAllocator { child: &mut heap };
-            defer tmp.destroy();
-            mut u8[2048] to_b = [];
-            mut u8[2048] cc_b = [];
-            mut u8[2048] bcc_b = [];
-            mut u8[512] su_b = [];
-            sync_outbox.autosave_draft(
-                self.data_dir,
-                self.compose.to_input.copy_text(&mut to_b),
-                self.compose.cc_input.copy_text(&mut cc_b),
-                self.compose.bcc_input.copy_text(&mut bcc_b),
-                self.compose.subject_input.copy_text(&mut su_b),
-                self.compose.full_body(&mut tmp),
-                &mut tmp,
-            );
+            autosave_compose(self);
         } else {
             validate_account_selection(self);
         }

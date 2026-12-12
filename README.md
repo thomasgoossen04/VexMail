@@ -40,6 +40,13 @@ The installers are not code-signed: Windows SmartScreen shows a warning (**More 
 
 On Windows, use `VexMail-cli.exe` (in `%LOCALAPPDATA%\Programs\VexMail`) for the command-line modes below.
 
+## Updates
+
+Installed copies check for a new release once a day (**Settings → General → Check for Updates**). Choosing
+**Download** fetches the new installer and checks its signature; **Restart to update** installs it. The Linux
+packages ask for your password, because the package manager does the installing. Copies built from source
+and webmail servers do not update themselves.
+
 ## Building from source
 
 Install the [Vex toolchain](https://github.com/thomasgoossen04/Vex/releases) (`vmm` / `vex`), plus `cmake` and a C++20 compiler (and the Vulkan SDK on Linux/Windows if you want GPU acceleration):

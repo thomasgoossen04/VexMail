@@ -160,6 +160,8 @@ pub struct AccountSettingsState {
     pub usize active_tab;
     pub usize default_inbox_idx;
     pub usize refresh_idx;
+    /// 0: check for updates, 1: don't.
+    pub usize update_idx;
     pub usize theme_mode_idx;
     pub usize theme_preset_idx;
     pub bool theme_dirty;
@@ -263,6 +265,11 @@ usize refresh_to_idx(u32 minutes) {
     return 4;
 }
 
+usize update_to_idx(bool on) {
+    if (on) return 0;
+    return 1;
+}
+
 usize default_inbox_to_idx(string s) {
     if (str.eq_ignore_ascii_case(s, "feed")) return 1;
     if (str.eq_ignore_ascii_case(s, "screener")) return 2;
@@ -345,6 +352,7 @@ pub AccountSettingsState create(mut Allocator alloc, SettingsStore* st) {
         active_tab: TAB_GENERAL,
         default_inbox_idx: default_inbox_to_idx(st.value.default_inbox),
         refresh_idx: refresh_to_idx(st.value.auto_refresh_minutes),
+        update_idx: update_to_idx(st.value.auto_update_check),
         theme_mode_idx: theme_mgr.mode_to_idx(st.value.theme),
         theme_preset_idx: theme_mgr.preset_to_idx(st.value.theme_preset),
         theme_dirty: false,
@@ -713,6 +721,7 @@ pub bool save(
     }
 
     st.value.default_inbox = idx_to_default_inbox(self.default_inbox_idx);
+    st.value.auto_update_check = self.update_idx == 0;
     // Keep a hand-edited interval unless another choice was picked.
     if (refresh_to_idx(st.value.auto_refresh_minutes) != self.refresh_idx) {
         st.value.auto_refresh_minutes = refresh_minutes(self.refresh_idx);
@@ -1193,6 +1202,14 @@ mut Element* render_general_page(mut AccountSettingsState* self, bool system_dar
         *dirty = true;
     }
 
+    string[2] update_labels = ["On", "Off"];
+    mut Element* update_seg = navigation.segmented("cfg-auto-update", update_labels, self.update_idx);
+    Option<usize> update_sel = update_seg.selected();
+    if (update_sel.is_some() && update_sel.unwrap() != self.update_idx) {
+        self.update_idx = update_sel.unwrap();
+        *dirty = true;
+    }
+
     mut bool theme_changed = false;
     mut Element* appearance = render_appearance_picker(
         "cfg-theme",
@@ -1331,6 +1348,11 @@ mut Element* render_general_page(mut AccountSettingsState* self, bool system_dar
                 "Check for New Mail",
                 "How often VexMail syncs and retries the Outbox on its own.",
                 refresh_seg,
+            ),
+            inputs.field(
+                "Check for Updates",
+                "Look for a new version of VexMail once a day. Nothing is installed without asking.",
+                update_seg,
             ),
             card.separator(),
             ui.column().full_width().gap(8.0).children([

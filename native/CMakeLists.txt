@@ -69,6 +69,14 @@ if(TARGET ggml-vulkan)
     endif()
 endif()
 if(APPLE)
+    # These libraries are built by Apple clang but linked by zig: add what clang would have linked by
+    # itself (`@available` in the Metal backend needs its runtime library).
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -print-file-name=libclang_rt.osx.a
+        OUTPUT_VARIABLE CLANG_RT OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(EXISTS "${CLANG_RT}")
+        list(APPEND LINK_LINES "${CLANG_RT}")
+    endif()
+    list(APPEND LINK_LINES "-lobjc")
     list(APPEND LINK_LINES "-framework Foundation" "-framework Metal" "-framework MetalKit")
     if(TARGET ggml-blas)
         list(APPEND LINK_LINES "-framework Accelerate")
