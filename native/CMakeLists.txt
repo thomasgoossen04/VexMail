@@ -80,6 +80,8 @@ if(APPLE AND NOT CMAKE_CROSSCOMPILING)
         list(APPEND LINK_LINES "${CLANG_RT}")
     endif()
     list(APPEND LINK_LINES "-lobjc")
+    # Vex's software UI backend uses Core Graphics to present frames.
+    list(APPEND LINK_LINES "-framework CoreGraphics")
     list(APPEND LINK_LINES "-framework Foundation" "-framework Metal" "-framework MetalKit")
     if(TARGET ggml-blas)
         list(APPEND LINK_LINES "-framework Accelerate")
