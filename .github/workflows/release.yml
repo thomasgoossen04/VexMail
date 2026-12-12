@@ -1,11 +1,7 @@
-# Builds and publishes VexMail releases on pushes to `main` using a single Linux runner.
-#
-# Produces release archives + a `stable.json` manifest compatible with Vex's `update` package:
-#   feed_url = "https://github.com/thomasgoossen04/VexMail/releases/latest/download/{channel}.json"
-#
-# Optional repository secrets:
-#   - VEXMAIL_RELEASE_KEY : Ed25519 key JSON from `vxrelease keygen` to sign `stable.json`
-#   - MACOS_SDK_URL       : Optional tarball URL of a macOS SDK (for Cocoa/Metal cross-linking on Linux)
+# Builds installers and publishes a GitHub Release on pushes to `main`:
+#   Windows: VexMail-<ver>-windows-x86_64-setup.exe (NSIS, cross-built on Linux)
+#   Linux:   .deb, .rpm, Arch .pkg.tar.zst and an AppImage
+#   macOS:   VexMail-<ver>-macos-aarch64.dmg (built on a Mac; a failure there does not block the release)
 name: release
 
 on:
@@ -21,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release:
-    name: Build & Release (Linux runner)
+  linux-windows:
+    name: Build Linux & Windows installers
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout VexMail
@@ -32,10 +28,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build zip unzip pkg-config patchelf file \
+            cmake ninja-build unzip pkg-config patchelf file nsis \
             libvulkan-dev glslc glslang-tools spirv-headers \
-            libx11-dev libxkbcommon-dev libwayland-dev \
-            python3-cryptography
+            libx11-dev libxkbcommon-dev libwayland-dev
 
       - name: Cache Vex Zig C23 toolchain
         uses: actions/cache@v4
@@ -56,29 +51,6 @@ jobs:
           "$RUNNER_TEMP/vex/bin/vex" --version
           "$RUNNER_TEMP/vex/bin/vmm" --version
           "$RUNNER_TEMP/vex/bin/vex" toolchain install
-          # Compat fix for Vex <=0.2.11 Windows cross-compile (fixed upstream in Vex 0.2.12):
-          # 1. `bool near` collides with Windows <minwindef.h> `#define near`
-          # 2. `StretchDIBits` needs dynamic gdi32.dll load when cross-linking with zig cc
-          UI_DIR="$RUNNER_TEMP/vex/share/vex/pkgs/ui/src"
-          python3 - "$UI_DIR/cx.vx" "$UI_DIR/vx_sw_present.h" <<'PY'
-          import sys
-          cx_path, sw_path = sys.argv[1], sys.argv[2]
-          cx = open(cx_path).read()
-          if "bool near = " in cx:
-              cx = cx.replace("bool near = ", "bool is_near = ").replace("&& near &&", "&& is_near &&")
-              open(cx_path, "w").write(cx)
-          sw = open(sw_path).read()
-          old = "    StretchDIBits(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"
-          if old in sw:
-              new = """    typedef int (WINAPI *vx_stretch_dibits_fn)(HDC, int, int, int, int, int, int, int, int, const VOID*, const BITMAPINFO*, UINT, DWORD);
-              static vx_stretch_dibits_fn p_stretch = NULL;
-              if (!p_stretch) {
-                  HMODULE gdi = LoadLibraryA("gdi32.dll");
-                  if (gdi) p_stretch = (vx_stretch_dibits_fn)(void*)GetProcAddress(gdi, "StretchDIBits");
-              }
-              if (p_stretch) p_stretch(hdc, 0, 0, (int)w, (int)h, 0, 0, (int)w, (int)h, p->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY);"""
-              open(sw_path, "w").write(sw.replace(old, new, 1))
-          PY
 
       - name: Cache llama.cpp & native builds
         uses: actions/cache@v4
@@ -100,120 +72,104 @@ jobs:
           set -euo pipefail
           VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' vmm.toml | head -n1)"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
           echo "Building VexMail v$VER"
 
-      - name: Build Linux x86_64 release (tar.gz + AppImage)
+      - name: Install packaging tools
         run: |
           set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
-          vmm build --release --target linux
-          mkdir -p dist/linux-x86_64
-          cp target/x86_64-linux-gnu.2.28/release/VexMail dist/linux-x86_64/VexMail
-          cp target/x86_64-linux-gnu.2.28/release/libai_bridge.so dist/linux-x86_64/libai_bridge.so
-          # Make VexMail resolve libai_bridge.so from its own directory regardless of install path.
-          patchelf --set-rpath '$ORIGIN' dist/linux-x86_64/VexMail
-          tar -czf "dist/VexMail-${VER}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
-
-          # Also package a standalone single-file AppImage for Linux desktop users.
-          APPDIR="dist/VexMail.AppDir"
-          mkdir -p "$APPDIR/usr/bin"
-          cp dist/linux-x86_64/VexMail "$APPDIR/usr/bin/VexMail"
-          cp dist/linux-x86_64/libai_bridge.so "$APPDIR/usr/bin/libai_bridge.so"
-          cat > "$APPDIR/AppRun" <<'EOF'
-          #!/usr/bin/env bash
-          HERE="$(dirname "$(readlink -f "${0}")")"
-          export LD_LIBRARY_PATH="${HERE}/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          exec "${HERE}/usr/bin/VexMail" "$@"
-          EOF
-          chmod +x "$APPDIR/AppRun"
-          cat > "$APPDIR/vexmail.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=VexMail
-          Comment=Privacy-first email client with local AI triage
-          Exec=VexMail
-          Icon=vexmail
-          Categories=Network;Email;
-          Terminal=false
-          EOF
-          cat > "$APPDIR/vexmail.svg" <<'EOF'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-            <rect width="128" height="128" rx="28" fill="#18181b"/>
-            <rect x="20" y="34" width="88" height="60" rx="10" fill="none" stroke="#f4f4f5" stroke-width="8"/>
-            <path d="M24 40 L64 70 L104 40" fill="none" stroke="#60a5fa" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          EOF
-          cp "$APPDIR/vexmail.svg" "$APPDIR/.DirIcon"
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-          chmod +x "$RUNNER_TEMP/appimagetool"
-          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$RUNNER_TEMP/appimagetool" --no-appstream \
-            "$APPDIR" "dist/VexMail-${VER}-x86_64.AppImage"
-          chmod +x "dist/VexMail-${VER}-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Cross-build Windows x86_64 release
+      - name: Build Linux installers
         run: |
-          set -euo pipefail
+          vmm build --release --target linux
+          scripts/package_linux.sh
+
+      - name: Cross-build Windows installer
+        run: |
           VMM_TARGET_OS=windows VMM_TARGET_ARCH=x86_64 bash scripts/build_native.sh
           vmm build --release --target windows
-          mkdir -p dist/windows-x86_64
-          cp target/x86_64-windows-gnu/release/VexMail.exe dist/windows-x86_64/VexMail.exe
-          cp target/x86_64-windows-gnu/release/ai_bridge.dll dist/windows-x86_64/ai_bridge.dll
-          (cd dist/windows-x86_64 && zip -9 -r "../VexMail-${{ steps.ver.outputs.version }}-windows-x86_64.zip" .)
+          scripts/package_windows.sh
 
-      - name: Cross-build macOS aarch64 release (when MACOS_SDK_URL is configured)
-        if: env.MACOS_SDK_URL != ''
-        continue-on-error: true
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-linux-windows
+          if-no-files-found: error
+          path: |
+            dist/*.exe
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.AppImage
+
+  macos:
+    name: Build macOS installer
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - name: Checkout VexMail
+        uses: actions/checkout@v4
+
+      - name: Install Vex toolchain
         env:
-          MACOS_SDK_URL: ${{ secrets.MACOS_SDK_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/macos-sdk"
-          curl -fsSL "$MACOS_SDK_URL" | tar -xz -C "$RUNNER_TEMP/macos-sdk" --strip-components=1
-          export SDKROOT="$RUNNER_TEMP/macos-sdk"
-          VMM_TARGET_OS=macos VMM_TARGET_ARCH=aarch64 bash scripts/build_native.sh
-          vmm build --release --target macos
-          mkdir -p dist/macos-aarch64
-          cp target/aarch64-macos/release/VexMail dist/macos-aarch64/VexMail
-          cp native/build-macos-aarch64/*ai_bridge*.dylib dist/macos-aarch64/libai_bridge.dylib
-          tar -czf "dist/VexMail-${{ steps.ver.outputs.version }}-macos-aarch64.tar.gz" -C dist/macos-aarch64 .
+          mkdir -p "$RUNNER_TEMP/vex"
+          gh release download --repo thomasgoossen04/Vex --pattern 'vex-*-aarch64-macos.tar.gz' --dir "$RUNNER_TEMP/vex"
+          tar -xzf "$RUNNER_TEMP/vex"/vex-*-aarch64-macos.tar.gz -C "$RUNNER_TEMP/vex" --strip-components=1
+          echo "$RUNNER_TEMP/vex/bin" >> "$GITHUB_PATH"
+          echo "VEX_CC=zig" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/vex/bin/vex" toolchain install
 
-      - name: Generate signed update manifest (stable.json) & checksums
-        env:
-          VEXMAIL_RELEASE_KEY: ${{ secrets.VEXMAIL_RELEASE_KEY }}
+      - name: Build macOS installer
         run: |
           set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
-          TAG="${{ steps.ver.outputs.tag }}"
-          python3 scripts/sign_manifest.py \
-            --product "VexMail" \
-            --channel "stable" \
-            --version "$VER" \
-            --repo "${{ github.repository }}" \
-            --tag "$TAG" \
-            --asset "linux:x86_64:tar.gz:dist/VexMail-${VER}-linux-x86_64.tar.gz" \
-            --asset "windows:x86_64:zip:dist/VexMail-${VER}-windows-x86_64.zip" \
-            --asset "macos:aarch64:tar.gz:dist/VexMail-${VER}-macos-aarch64.tar.gz" \
-            --out dist/stable.json
-          (cd dist && sha256sum VexMail-*.AppImage VexMail-*.tar.gz VexMail-*.zip stable.json 2>/dev/null > sha256sums.txt || sha256sum VexMail-*.tar.gz stable.json > sha256sums.txt)
-          cat dist/sha256sums.txt
+          command -v ninja >/dev/null || brew install ninja
+          vmm build --release
+          scripts/package_macos.sh
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-macos
+          if-no-files-found: error
+          path: dist/*.dmg
+
+  publish:
+    name: Publish release
+    needs: [linux-windows, macos]
+    if: ${{ !cancelled() && needs.linux-windows.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout VexMail
+        uses: actions/checkout@v4
+
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: dist
+          merge-multiple: true
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.ver.outputs.tag }}"
-          VER="${{ steps.ver.outputs.version }}"
-          ASSETS=(dist/stable.json dist/sha256sums.txt)
-          for f in dist/VexMail-*.AppImage dist/VexMail-*.tar.gz dist/VexMail-*.zip; do
-            [ -f "$f" ] && ASSETS+=("$f")
-          done
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' vmm.toml | head -n1)"
+          TAG="v$VER"
+          (cd dist && sha256sum VexMail* vexmail* 2>/dev/null > sha256sums.txt || true)
+          cat dist/sha256sums.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" \
+            gh release create "$TAG" dist/* \
+              --target "${{ github.sha }}" \
               --title "VexMail $VER" \
               --notes "Automated release of VexMail $VER built from commit ${{ github.sha }}." \
               --latest

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VexMail
+Comment=Privacy-first email client with local AI triage
+Exec=vexmail
+Icon=vexmail
+Categories=Network;Email;
+Terminal=false

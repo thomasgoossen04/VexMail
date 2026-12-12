@@ -1,0 +1,33 @@
+# Built by scripts/package_linux.sh: `nfpm package -p deb|rpm|archlinux`.
+name: vexmail
+arch: amd64
+version: ${VERSION}
+maintainer: Thomas Goossen <https://github.com/thomasgoossen04>
+description: Privacy-first email client with local AI triage
+homepage: https://github.com/thomasgoossen04/VexMail
+section: mail
+
+contents:
+  - src: ./dist/linux/VexMail
+    dst: /opt/vexmail/VexMail
+    file_info:
+      mode: 0755
+  - src: ./dist/linux/libai_bridge.so
+    dst: /opt/vexmail/libai_bridge.so
+  - src: /opt/vexmail/VexMail
+    dst: /usr/bin/vexmail
+    type: symlink
+  - src: ./packaging/linux/vexmail.desktop
+    dst: /usr/share/applications/vexmail.desktop
+  - src: ./packaging/linux/vexmail.png
+    dst: /usr/share/icons/hicolor/256x256/apps/vexmail.png
+  - src: ./packaging/vexmail.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/vexmail.svg
+
+overrides:
+  deb:
+    depends: [libc6, libstdc++6, libvulkan1]
+  rpm:
+    depends: [glibc, libstdc++, vulkan-loader]
+  archlinux:
+    depends: [glibc, gcc-libs, vulkan-icd-loader]

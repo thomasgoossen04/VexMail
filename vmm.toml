@@ -1,6 +1,8 @@
 [package]
 name = "VexMail"
-version = "0.1.0"
+version = "0.1.1"
+# 0.2.12 has the Direct3D icon shader and GPU fallback window fixes.
+vex = ">=0.2.12"
 vex_packages = ["app", "mail", "web"]
 
 [dependencies]

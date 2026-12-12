@@ -1851,6 +1851,20 @@ void handle_shortcuts(mut VexMailView* self, mut Cx* cx) {
     }
 }
 
+/// The manifest, so the version shown is the one the installers are built with.
+string MANIFEST = @embed("../../vmm.toml");
+
+/// "VexMail v<version>", from the first `version = "..."` line of `vmm.toml`.
+string version_label(mut Cx* cx) {
+    mut string version = "?";
+    var key = str.split_once(MANIFEST, "version = \"");
+    if (key.is_some()) {
+        var value = str.split_once(key.unwrap().second, "\"");
+        if (value.is_some()) version = value.unwrap().first;
+    }
+    return cx.fmt("VexMail v{}", [fmt.s(version)]);
+}
+
 pub mut Element* render(mut VexMailView* self, mut Cx* cx) {
     // Poll background triage worker for newly scored emails.
     mut bool need_reload = false;
@@ -1903,7 +1917,7 @@ pub mut Element* render(mut VexMailView* self, mut Cx* cx) {
             ui.label(status_left).text_size(11.0).text_color(t.text_muted).selectable(false),
         ],
         [
-            ui.label("VexMail v0.1.0").text_size(11.0).text_color(t.text_muted).selectable(false),
+            ui.label(version_label(cx)).text_size(11.0).text_color(t.text_muted).selectable(false),
         ],
     );
 

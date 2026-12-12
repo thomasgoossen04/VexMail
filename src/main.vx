@@ -90,6 +90,14 @@ string join_path(string dir, string file, mut Allocator alloc) {
     return sb.finish();
 }
 
+int run_desktop(mut VexMailView* view, AppConfig cfg) {
+    ui.run(view, cfg) catch {
+        log.err("Failed to start desktop UI.");
+        return 1;
+    };
+    return 0;
+}
+
 int main() {
     mut HeapAllocator heap = HeapAllocator {};
     mut ArenaAllocator boot_arena = ArenaAllocator { child: &mut heap };
@@ -258,9 +266,13 @@ int main() {
     mut AppConfig ui_cfg = AppConfig.default(APP_NAME);
     ui_cfg.storage_id = APP_ID;
     ui_cfg.theme = some(theme_mgr.resolve_theme(st.value.theme, st.value.theme_preset, view.system_dark));
-    ui.run(&mut view, ui_cfg) catch {
-        io.eprintln("Failed to start desktop UI.");
-        return 1;
-    };
-    return 0;
+    // The installed Windows app has no console: keep a copy of the log in vexmail.log.
+    if (log_sink_opt.is_some()) {
+        mut log.FileSink file = log_sink_opt.unwrap();
+        mut log.ConsoleSink console = log.ConsoleSink {};
+        mut log.TeeSink tee = log.TeeSink { first: &mut console, second: &mut file };
+        with ctx.log_sink = &mut tee;
+        return run_desktop(&mut view, ui_cfg);
+    }
+    return run_desktop(&mut view, ui_cfg);
 }

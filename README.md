@@ -18,6 +18,23 @@ VexMail is a single native binary that runs as a GPU-accelerated desktop app or 
 - **Encrypted local credentials.** IMAP/SMTP passwords are encrypted at rest with XChaCha20-Poly1305 (`<config>/master.key`, `0600`), with optional `VEXMAIL_MAIL_PASSWORD` / `VEXMAIL_MASTER_KEY` environment overrides for VPS deployments.
 - **Customizable.** First-run setup wizard, System / Light / Dark modes across 8 built-in themes, and click-to-rebind keyboard shortcuts.
 
+## Installing
+
+Download the file for your system from [Releases](https://github.com/thomasgoossen04/VexMail/releases/latest):
+
+| System | File | Install |
+| --- | --- | --- |
+| Windows | `VexMail-<version>-windows-x86_64-setup.exe` | Run it. Installs for the current user, no administrator rights. |
+| Debian / Ubuntu | `vexmail_<version>_amd64.deb` | `sudo apt install ./vexmail_*.deb` |
+| Fedora / openSUSE | `vexmail-<version>-1.x86_64.rpm` | `sudo dnf install ./vexmail-*.rpm` |
+| Arch | `vexmail-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U vexmail-*.pkg.tar.zst` |
+| Other Linux | `VexMail-<version>-x86_64.AppImage` | `chmod +x`, then run it. |
+| macOS (Apple silicon) | `VexMail-<version>-macos-aarch64.dmg` | Drag VexMail onto Applications. |
+
+The installers are not code-signed: Windows SmartScreen shows a warning (**More info → Run anyway**), and on macOS you have to allow the app under **System Settings → Privacy & Security**.
+
+On Windows, use `VexMail-cli.exe` (in `%LOCALAPPDATA%\Programs\VexMail`) for the command-line modes below.
+
 ## Building from source
 
 Install the [Vex toolchain](https://github.com/thomasgoossen04/Vex/releases) (`vmm` / `vex`), plus `cmake` and a C++20 compiler (and the Vulkan SDK on Linux/Windows if you want GPU acceleration):
@@ -46,6 +63,6 @@ $ vmm check
 $ vmm test
 ```
 
-## Auto-update releases
+## Releases
 
-Pushes to `main` build release archives and publish a GitHub Release with a `stable.json` update manifest compatible with Vex's `update` package. To sign manifests with Ed25519 in CI, add your `vxrelease` key JSON as the `VEXMAIL_RELEASE_KEY` repository secret.
+Pushes to `main` build the installers (see `scripts/package_*.sh` and `packaging/`) and publish a GitHub Release tagged with the version in `vmm.toml`.

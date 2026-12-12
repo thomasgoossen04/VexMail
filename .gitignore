@@ -1,5 +1,6 @@
 # Vex build outputs
 /target/
+/dist/
 *.lock.tmp
 
 # Native llama.cpp clone & CMake build artifacts (fetched/built by [[pre_build]])
