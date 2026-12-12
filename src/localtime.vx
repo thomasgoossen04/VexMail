@@ -1,7 +1,7 @@
 /// Dates in the computer's time zone (`std.time` only knows UTC).
 module localtime;
 
-@c_import("time.h") as c;
+@c_import("vm_localtime.h") as c;
 import std.core.*;
 
 pub struct LocalTime {
@@ -14,16 +14,13 @@ pub struct LocalTime {
 }
 
 pub Option<LocalTime> at(i64 unix_secs) {
-    c.time_t seconds = unix_secs as c.time_t;
-    // `localtime` returns shared storage: copy out at once. Only the UI thread formats dates.
-    if (c.tm* t = c.localtime(&seconds)) {
-        return some(LocalTime {
-            year: t.tm_year as int + 1900,
-            month: t.tm_mon as int + 1,
-            day: t.tm_mday as int,
-            hour: t.tm_hour as int,
-            minute: t.tm_min as int,
-        });
-    }
-    return none();
+    mut i32[5] parts = [0, 0, 0, 0, 0];
+    if (c.vm_local_time(unix_secs, &mut parts[0]) == 0) return none();
+    return some(LocalTime {
+        year: parts[0] as int,
+        month: parts[1] as int,
+        day: parts[2] as int,
+        hour: parts[3] as int,
+        minute: parts[4] as int,
+    });
 }
