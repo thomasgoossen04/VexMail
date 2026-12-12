@@ -145,9 +145,7 @@ pub Result<ScoreOutput, AiError> score(mut HttpScorer* self, ScoreInput* input, 
         return err(AiError.InvalidResponse);
     }
 
-    mut ScoreOutput out = try scorer.parse_score_json(alloc, content_opt.unwrap());
-    scorer.apply_guards(input, &mut out);
-    return ok(out);
+    return scorer.model_score(alloc, input, content_opt.unwrap());
 }
 
 // --- Local TCP Mock OpenAI HTTP Server Test ---

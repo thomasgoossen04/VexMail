@@ -250,6 +250,7 @@ pub Result<SyncReport, MailError> sync_folder(
                 email_id: eid,
                 plain_text: pm.plain_text,
                 html_text: pm.html_text,
+                automated: pm.automated,
             };
             _ = db.put_email(&email_rec);
             _ = db.put_body(&body_rec);
@@ -372,7 +373,7 @@ pub void mock_imap_worker(mut void* arg) {
             _ = io.write_str(&mut conn, "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n* OK [UIDNEXT 11] Next UID\r\n");
             _ = io.write_str(&mut conn, fmt.bufprint(&mut resp_buf, "{} OK [READ-WRITE] SELECT completed\r\n", [fmt.s(tag)]));
         } else if (str.starts_with(cmd_upper, "UID FETCH")) {
-            string msg = "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: Real IMAP Sync\r\n\r\nSynced over TCP!\r\n";
+            string msg = "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: Real IMAP Sync\r\nList-ID: <news.example.com>\r\nList-Unsubscribe: <mailto:leave@example.com>\r\n\r\nSynced over TCP!\r\n";
             mut u8[512] fetch_buf = [];
             string head = fmt.bufprint(
                 &mut fetch_buf,
@@ -434,6 +435,7 @@ test "sync_folder syncs message from local mock IMAP server into MailDb" {
 
     EmailBody body = mail_db.get_body(eid, &mut arena).unwrap().unwrap();
     assert(str.contains(body.plain_text, "Synced over TCP!"));
+    assert(body.automated);
 
     SyncState ss = mail_db.get_sync_state(1, "INBOX", &mut arena).unwrap().unwrap();
     assert_eq(ss.last_uid, 10 as u32);

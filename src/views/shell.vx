@@ -1,5 +1,6 @@
 module views.shell;
 
+import ai.scorer;
 import mail;
 import mail.address;
 import mail.MailError;
@@ -699,6 +700,7 @@ pub void reload(mut VexMailView* self) {
         Option<AiScore> s_opt = self.db.get_score(e.id, data) ?? none<AiScore>();
         if (s_opt.is_some()) {
             sc = s_opt.unwrap();
+            sc.reason = scorer.checked_reason(body_text, sc.reason);
         } else if (e.folder == "Sent") {
             sc.reason = "Sent by you";
         } else if (TriageWorker* w = self.triage_worker.as_ptr()) {

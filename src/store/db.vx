@@ -142,6 +142,7 @@ EmailBody clone_body(mut Allocator alloc, EmailBody* b) {
         email_id: b.email_id,
         plain_text: clone_str(alloc, b.plain_text),
         html_text: clone_str(alloc, b.html_text),
+        automated: b.automated,
     };
 }
 

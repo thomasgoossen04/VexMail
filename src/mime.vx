@@ -25,6 +25,7 @@ pub struct ParsedMail {
     pub string subject;
     pub string message_id;
     pub string auth_results;
+    pub bool automated;
     pub i64 date_unix;
     pub string plain_text;
     pub string html_text;
@@ -256,6 +257,13 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
     if (reply_res.is_ok()) reply_to = join_addresses(alloc, reply_res.unwrap());
     string references = msg.header_text(alloc, "References") ?? "";
 
+    // Use top-level metadata only. These sender-supplied hints do not establish trust.
+    string submitted = msg.header("Auto-Submitted") ?? "";
+    string kind = str.trim((str.split_once(submitted, ";") ?? str.Pair { first: submitted }).first);
+    bool automated = str.eq_ignore_ascii_case(kind, "auto-generated") ||
+        (str.trim(msg.header("List-Id") ?? "").len > 0 &&
+         str.trim(msg.header("List-Unsubscribe") ?? "").len > 0);
+
     string auth_results = msg.header_text(alloc, "Authentication-Results") ?? "";
     string message_id = msg.message_id();
     i64 date_unix = msg.date() ?? 0;
@@ -319,6 +327,7 @@ pub Result<ParsedMail, MailError> parse_raw_email(mut Allocator alloc, string ra
         subject: subject,
         message_id: message_id,
         auth_results: auth_results,
+        automated: automated,
         date_unix: date_unix,
         plain_text: plain_text,
         html_text: html_text,
@@ -443,4 +452,18 @@ test "build_draft renders valid RFC 5322 message" {
     assert(str.contains(rendered, "Subject: Project update"));
     assert(str.contains(rendered, "bob@example.org"));
     assert(str.contains(rendered, "Everything is on track."));
+}
+
+test "automated mail uses top-level metadata regardless of language" {
+    mut HeapAllocator heap = HeapAllocator {};
+    mut ArenaAllocator arena = ArenaAllocator { child: &mut heap };
+    defer arena.destroy();
+
+    ParsedMail receipt = parse_raw_email(&mut arena, "Subject: ご注文ありがとうございます\r\nAuto-Submitted: Auto-Generated; source=shop\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n発送しました。").unwrap();
+    assert(receipt.automated);
+    assert_eq(receipt.subject, "ご注文ありがとうございます");
+    assert(str.contains(receipt.plain_text, "発送しました。"));
+
+    ParsedMail reply = parse_raw_email(&mut arena, "Auto-Submitted: no\r\nList-Id: <team.example>\r\n\r\nList-Unsubscribe: <mailto:leave@example.com>").unwrap();
+    assert(!reply.automated);
 }

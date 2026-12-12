@@ -151,6 +151,7 @@ void score_one_email(mut WorkerShared* sh, mut LlamaScorer* llama, u64 email_id,
         subject: e.subject,
         auth_results: "",
         body_excerpt: body_text,
+        automated: b_opt.is_some() && b_opt.unwrap().automated,
     };
 
     mut Result<ScoreOutput, AiError> res = err(AiError.NotReady);

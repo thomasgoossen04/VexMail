@@ -71,11 +71,13 @@ pub struct Email {
 }
 
 /// Cached email body stored separately in the `bodies` table so list queries stay fast.
-@pack.Pack(version: 1)
+@pack.Pack(version: 2)
 pub struct EmailBody {
     pub u64 email_id;
     pub string plain_text;
     pub string html_text;
+    /// Mailing list or auto-generated message headers detected during sync.
+    pub bool automated;
 }
 
 /// A decoded MIME attachment (or inline `cid:` image) as produced by parsing.

@@ -156,7 +156,7 @@ pub Result<ScoreOutput, AiError> score(mut LlamaScorer* self, ScoreInput* input,
     if (raw_json.len == 0) {
         return err(AiError.InvalidResponse);
     }
-    return scorer.parse_score_json(alloc, raw_json);
+    return scorer.model_score(alloc, input, raw_json);
 }
 
 test "LlamaScorer reports NotReady before model load and rejects missing GGUF cleanly" {
