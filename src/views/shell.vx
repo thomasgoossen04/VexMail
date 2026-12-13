@@ -163,6 +163,8 @@ pub struct VexMailView : ui.View {
     pub bool sidebar_collapsed;
     pub bool unread_only;
     pub u64 selected_email_id;
+    /// Keep a message automatically marked read in the unread list while it is open.
+    u64 auto_read_id;
     pub bool composing;
     pub bool show_settings;
     /// Messages ticked for a bulk action.
@@ -643,6 +645,7 @@ usize count_outbox_for_active(VexMailView* self) {
 }
 
 void select_first_visible_msg(mut VexMailView* self) {
+    self.auto_read_id = 0;
     mut u64 next_sel = 0;
     {
         MailEntry[] items = self.entries.items();
@@ -729,8 +732,8 @@ pub void reload(mut VexMailView* self) {
     }
     sort.sort_by(self.entries.items_mut(), newer_first);
 
-    if (self.entries.len() > 0 && self.selected_email_id == 0) {
-        self.selected_email_id = self.entries.items()[0].email.id;
+    if (self.selected_email_id == 0) {
+        select_first_visible_msg(self);
     }
 
     Result<List<OutboxItem>, table.TxError> ob_res = self.db.list_outbox(data);
@@ -792,7 +795,8 @@ bool matches_filter(VexMailView* self, MailEntry* entry) {
     if (!entry_in_nav(self, entry, self.active_nav)) {
         return false;
     }
-    if (self.unread_only && !entry.email.unread) {
+    if (self.unread_only && !entry.email.unread &&
+        !(entry.email.id == self.selected_email_id && entry.email.id == self.auto_read_id)) {
         return false;
     }
     mut u8[256] q_buf = [];
@@ -1774,12 +1778,13 @@ mut Element* render_reader_panel(mut VexMailView* self, mut Cx* cx, Theme* t) {
     mut Option<usize> sel_idx = none();
     for (i in 0..items.len) {
         if (items[i].email.id == self.selected_email_id) {
-            sel_idx = some(i);
+            if (self.selected_email_id != 0 && matches_filter(self, &items[i])) sel_idx = some(i);
             break;
         }
     }
 
     if (sel_idx.is_none()) {
+        self.selected_email_id = 0;
         return ui.column()
             .grow(1.0)
             .min_width(DETAIL_MIN_W)
@@ -1796,7 +1801,7 @@ mut Element* render_reader_panel(mut VexMailView* self, mut Cx* cx, Theme* t) {
             ]);
     }
 
-    MailEntry* cur = &items[sel_idx.unwrap()];
+    MailEntry* cur = &self.entries.items()[sel_idx.unwrap()];
     mut Color star_icon_col = t.text_muted;
     if (cur.email.flagged) {
         star_icon_col = t.warning;
@@ -2510,6 +2515,13 @@ pub mut Element* render(mut VexMailView* self, mut Cx* cx) {
         reload(self);
     }
 
+    if (cx.system_dark.is_some() && cx.system_dark.unwrap() != self.system_dark) {
+        self.system_dark = cx.system_dark.unwrap();
+        if (str.eq_ignore_ascii_case(self.settings.value.theme, "system") || self.settings.value.theme.len == 0) {
+            cx.set_theme(theme_mgr.resolve_theme(self.settings.value.theme, self.settings.value.theme_preset, self.system_dark));
+        }
+    }
+
     Theme* t = cx.theme();
 
     mut Element* expanded_side = render_sidebar(self, cx, t);
@@ -2764,6 +2776,7 @@ void select_message(mut VexMailView* self, u64 id, mut Cx* cx) {
         }
     }
     if (to_save.is_some()) {
+        if (self.unread_only) self.auto_read_id = id;
         Email[1] updated = [to_save.unwrap()];
         _ = self.db.user_update(updated, true, false);
         push_changes(self);
@@ -3268,6 +3281,7 @@ pub void on_action(mut VexMailView* self, Action act, mut Cx* cx) {
     } else if (act.kind == ACT_RESCREEN) {
         rescreen_targets(self);
     } else if (act.kind == ACT_TOGGLE_UNREAD_ONLY) {
+        self.auto_read_id = 0;
         self.unread_only = !self.unread_only;
     } else if (act.kind == ACT_TOGGLE_STAR || act.kind == ACT_TOGGLE_READ) {
         // Mixed selections go one way: star all, or mark all read.
@@ -3399,6 +3413,15 @@ test "multi-select: bulk star, archive, restore, trash and confirmed delete" {
     mut Cx cx = Cx.create(&mut heap, uic_theme.geist_dark());
     defer cx.destroy();
 
+    // Opening unread mail marks it read, but its row stays until selection changes.
+    on_action(&mut v, Action { kind: ACT_TOGGLE_UNREAD_ONLY }, &mut cx);
+    select_message(&mut v, 1, &mut cx);
+    assert_eq(count_visible(&v), 3 as usize);
+    select_message(&mut v, 2, &mut cx);
+    assert_eq(count_visible(&v), 2 as usize);
+    on_action(&mut v, Action { kind: ACT_TOGGLE_UNREAD_ONLY }, &mut cx);
+    select_message(&mut v, 1, &mut cx);
+
     // Search reaches the message body.
     v.search_input.set_text("needle");
     usize found = count_visible(&v);
@@ -3476,6 +3499,20 @@ test "HTML mail renders as a sandboxed frame in webmail and as native text on de
     assert(str.contains(page, "<iframe"));
     assert(str.contains(page, "data:image/png;base64,YWJj"));
     assert(!str.contains(page, "allow-scripts"));
+
+    v.search_input.set_text("no such message");
+    string filtered = ui.render_static_html(&mut v, theme, "VexMail", 1280.0, 800.0, true);
+    assert(str.contains(filtered, "Select a message to read"));
+    assert(!str.contains(filtered, "<iframe"));
+    assert_eq(v.selected_email_id, 0 as u64);
+
+    v.search_input.set_text("");
+    v.active_nav = NAV_TRASH;
+    reload(&mut v);
+    assert_eq(v.selected_email_id, 0 as u64);
+    v.active_nav = NAV_ALL;
+    reload(&mut v);
+    assert_eq(v.selected_email_id, 1 as u64);
 
     // A browser click on a list checkbox reaches the view (the first 24x40 hit area is "Select all").
     mut Cx web_cx = Cx.create(&mut heap, theme);

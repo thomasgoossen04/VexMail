@@ -655,7 +655,7 @@ pub Response handle_request(
 
         // Prime Cx hit table for interactive SSR events, then render full HTML document.
         _ = ui.handle_ssr_event(self.view, &mut self.cx, &mut self.dl, self.viewport_w, self.viewport_h, "");
-        string doc = ui.render_static_html(self.view, self.theme, "VexMail", self.viewport_w, self.viewport_h, true);
+        string doc = ui.render_static_html(self.view, self.cx.theme, "VexMail", self.viewport_w, self.viewport_h, true);
         string csrf = extract_cookie(&req.headers, CSRF_COOKIE) ?? random_hex_token(req_alloc);
         string full_html = inject_webmail_chrome(req_alloc, doc, csrf);
         mut Response resp = make_response(req_alloc, 200, "text/html; charset=utf-8", full_html);
