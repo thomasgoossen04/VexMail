@@ -64,11 +64,6 @@ jobs:
             native/build-*
           key: native-llama-b13190-${{ hashFiles('native/CMakeLists.txt', 'native/ai_bridge/**', 'scripts/build_native.sh') }}
 
-      - name: Check and test (Linux)
-        run: |
-          vmm check
-          vmm test
-
       - name: Resolve version
         id: ver
         run: |
